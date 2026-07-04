@@ -22,8 +22,15 @@ logger = logging.getLogger('finance')
 
 PRECADASTRO_ACTION = 'invoice_precadastro_create'
 PRECADASTRO_DRY_RUN_ACTION = 'invoice_precadastro_dry_run'
+PRECADASTRO_SKIP_NEW_MODE_ACTION = 'invoice_precadastro_skipped_new_mode'
 LIBERA_COBRANCA_ACTION = 'invoice_cobranca_liberada'
 LIBERA_COBRANCA_DRY_RUN_ACTION = 'invoice_cobranca_liberada_dry_run'
+
+# B2/R5 (arquitetura §2.9): modos novos do pagamento Único cujo parcelamento
+# NÃO é representável pelo split igualitário atual (N parcelas iguais).
+# A fase Financeiro implementará a geração correta (entrada+parcelas, split
+# configurável, parcela final no gatilho da entrega, juros de cartão).
+PRECADASTRO_UNSUPPORTED_MODES = ('metade_entrega', 'entrada_parcelas')
 
 # Papel de cada invoice pré-cadastrada dentro do plano (payment_details).
 ROLE_ENTRADA = 'entrada'
@@ -69,11 +76,32 @@ def _resolve_approved_proposal(prospect):
     )
 
 
+def _one_time_representable(plan) -> bool:
+    """R5 (§2.9): o bloco one-time do plano é representável pelo split
+    igualitário atual (N parcelas iguais)?
+
+    False para os modos novos com parcelas desiguais ou gatilho de entrega
+    (`metade_entrega` é pulado MESMO com split=50 — a parcela final vence no
+    gatilho da entrega, data desconhecida) e para cartão COM juros (o valor
+    repassado difere do nominal). True para '' (legado), 'avista', 'boleto'
+    e 'cartao' sem juros.
+    """
+    mode = getattr(plan, 'one_time_mode', '') or ''
+    if mode in PRECADASTRO_UNSUPPORTED_MODES:
+        return False
+    if mode == 'cartao' and getattr(plan, 'card_interest_mode', '') == 'com':
+        return False  # valor com juros repassado difere do nominal
+    return True
+
+
 def _build_precadastro_entries(prospect, plan) -> list[dict]:
     """Monta as parcelas (entrada/parcelas/recorrentes) a partir do plano.
 
     Retorna lista de dicts {description, value, due_date, role, method,
     sequence, total} — sem tocar o banco (usado também no dry_run).
+
+    R5 (§2.9): modos novos não representáveis PULAM o bloco one-time (o
+    caller audita o skip); o bloco recorrente segue gerando normalmente.
     """
     today = timezone.now().date()
     entries: list[dict] = []
@@ -82,6 +110,7 @@ def _build_precadastro_entries(prospect, plan) -> list[dict]:
     has_one_time = (
         plan.plan_type in ('one_time', 'setup_plus_recurring')
         and Decimal(plan.one_time_amount or 0) > 0
+        and _one_time_representable(plan)
     )
 
     if has_one_time:
@@ -179,6 +208,40 @@ def precadastrar_invoice_da_proposta(prospect, dry_run: bool = False) -> list:
 
     plan = proposal.payment_plan
     entries = _build_precadastro_entries(prospect, plan)
+
+    # R5 (§2.9): bloco one-time pulado por modo novo não representável —
+    # rastro VISÍVEL (as parcelas do único devem ser criadas manualmente até
+    # a fase Financeiro). Vale para dry_run E on.
+    one_time_skipped = (
+        plan.plan_type in ('one_time', 'setup_plus_recurring')
+        and Decimal(plan.one_time_amount or 0) > 0
+        and not _one_time_representable(plan)
+    )
+    if one_time_skipped:
+        logger.warning(
+            'Pre-cadastro F4: one_time_mode=%s (juros=%s) da proposta %s nao '
+            'e representavel pelo split igualitario — parcelas do unico NAO '
+            'pre-cadastradas (prospect %s).',
+            plan.one_time_mode, plan.card_interest_mode or '-',
+            proposal.number, prospect.id,
+        )
+        log_audit(
+            None, PRECADASTRO_SKIP_NEW_MODE_ACTION, 'invoice',
+            details=(
+                f'one_time_mode={plan.one_time_mode} não representável — '
+                f'parcelas do único NÃO pré-cadastradas (criar manualmente '
+                f'até a fase Financeiro). proposta={proposal.number} '
+                f'prospect={prospect.id}'
+            ),
+            new_value={
+                'prospect': prospect.id,
+                'proposal': proposal.id,
+                'one_time_mode': plan.one_time_mode,
+                'card_interest_mode': plan.card_interest_mode,
+                'one_time_amount': str(plan.one_time_amount),
+            },
+        )
+
     if not entries:
         logger.warning(
             'Pre-cadastro F4: plano da proposta %s sem valores (> 0) — '
