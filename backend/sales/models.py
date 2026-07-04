@@ -1,4 +1,5 @@
 import uuid
+from decimal import Decimal
 
 from django.db import models
 from django.conf import settings
@@ -334,6 +335,15 @@ class Prospect(models.Model):
         return f"{self.company_name} - {self.get_status_display()}"
 
 
+# Estados de um item de "O que está incluso" para o cliente (D6 — Parte 1
+# Planejado × Realizado). Module-level para reuso serializer/validação.
+INCLUSION_STATUS_CHOICES = [
+    ('incluso', 'Incluso'),
+    ('cliente_paga', 'Cliente paga'),
+    ('nao_tem', 'Não tem'),
+]
+
+
 class Proposal(models.Model):
     TYPE_CHOICES = [
         ('software_dev', 'Desenvolvimento de Software'),
@@ -408,12 +418,60 @@ class Proposal(models.Model):
     # esta proposta. Sem isso, re-aprovar duplica os ClientCost de Closer/SDR.
     commissions_generated_at = models.DateTimeField(null=True, blank=True)
 
+    # ─── Proposta em 2 momentos: PLANEJADO × REALIZADO (Parte 1 Comercial) ───
+    # Valor de tabela (planejado): do projeto no Único, do SETUP no
+    # Setup+Mensal. Null = proposta legada ou Só Mensal — desliga todo o fluxo
+    # novo (piso, fechamento implícito, congelamentos por role).
+    table_value = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    # Margem de desconto autorizada (%). Piso = table_value × (1 − margem/100).
+    discount_margin_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    # "O que está incluso" para o cliente (D6): lista [{"name": str,
+    # "status": incluso|cliente_paga|nao_tem}] — mesmo padrão de scope/deliverables.
+    inclusions = models.JSONField(default=list, blank=True)
+    # Timestamp do registro do fechamento (REALIZADO). Setado EXCLUSIVAMENTE
+    # pela action approve — com payload (explícito) ou sem payload em proposta
+    # com tabela (fechamento implícito).
+    closed_value_at = models.DateTimeField(null=True, blank=True)
+
     class Meta:
         db_table = 'proposals'
         ordering = ['-created_at']
 
     def __str__(self):
         return f"Proposta #{self.number} - {self.title}"
+
+    @property
+    def floor_value(self):
+        """Piso autorizado = table_value × (1 − discount_margin_pct/100). None sem tabela."""
+        if self.table_value is None:
+            return None
+        return (
+            self.table_value
+            * (Decimal('1') - self.discount_margin_pct / Decimal('100'))
+        ).quantize(Decimal('0.01'))
+
+    @property
+    def closed_value(self):
+        """Valor fechado p/ indicador: total_value (Único e Setup+Mensal — nos dois,
+        _enforce_commercial_total garante total_value == one_time_amount).
+        None quando recurring_only (sem componente one-time)."""
+        plan = getattr(self, 'payment_plan', None)
+        if plan is not None and plan.plan_type == 'recurring_only':
+            return None
+        return self.total_value
+
+    @property
+    def discount_pct(self):
+        """% de desconto realizado = (1 − fechado/tabela) × 100. Negativo = fechou acima.
+        None se: sem tabela (legada), tabela zero, sem fechamento registrado, ou Só Mensal."""
+        if self.table_value in (None, 0) or self.closed_value_at is None:
+            return None
+        closed = self.closed_value
+        if closed is None:
+            return None
+        return (
+            (Decimal('1') - closed / self.table_value) * Decimal('100')
+        ).quantize(Decimal('0.01'))
 
 
 class ProposalView(models.Model):
@@ -785,6 +843,21 @@ RECURRING_METHOD_CHOICES = [
     ('transfer', 'Transferência'),
 ]
 
+# Modos de cobrança do pagamento Único/Setup (D5 — Planejado × Realizado).
+# '' (blank) = legado: comporta-se como hoje via one_time_method.
+ONE_TIME_MODE_CHOICES = [
+    ('avista', 'À vista (PIX)'),
+    ('metade_entrega', '50% início + 50% na entrega'),
+    ('entrada_parcelas', 'Entrada + parcelas'),
+    ('boleto', 'Boleto parcelado'),
+    ('cartao', 'Cartão de crédito'),
+]
+
+CARD_INTEREST_CHOICES = [
+    ('sem', 'Sem juros (taxa nossa)'),
+    ('com', 'Com juros (repassa ao cliente)'),
+]
+
 
 class Service(models.Model):
     """Catálogo de serviços que podem ser incluídos em propostas e contratos."""
@@ -858,6 +931,26 @@ class ProposalPaymentPlan(models.Model):
     recurring_duration_months = models.IntegerField(null=True, blank=True)
     recurring_first_due = models.DateField(null=True, blank=True)
     recurring_notes = models.TextField(blank=True)
+
+    # ─── Modos do pagamento Único (D5 — Planejado × Realizado) ───────────────
+    # one_time_method (pix/credit_card/boleto) permanece intocado e continua
+    # alimentando o F4; os campos abaixo só CAPTURAM o modo real de cobrança
+    # (a geração de faturas pelos modos novos é da fase Financeiro).
+    one_time_mode = models.CharField(
+        max_length=20, choices=ONE_TIME_MODE_CHOICES, blank=True, default='',
+    )
+    # Entrada X quando entrada_parcelas (parcelas Y = (total−X)/one_time_installments)
+    one_time_entry_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    # % no início quando metade_entrega
+    split_start_pct = models.DecimalField(max_digits=5, decimal_places=2, default=50)
+    # Parcela final vence no gatilho da entrega (Financeiro/Operacional consomem)
+    final_on_delivery = models.BooleanField(default=False)
+    # 'sem' (taxa nossa) · 'com' (repassa ao cliente) — só quando cartao
+    card_interest_mode = models.CharField(
+        max_length=5, choices=CARD_INTEREST_CHOICES, blank=True, default='',
+    )
+    # Taxa da operadora informada na proposta
+    card_fee_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
