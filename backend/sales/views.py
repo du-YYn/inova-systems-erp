@@ -2,6 +2,7 @@ import hmac
 import io
 import logging
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 
 from django.conf import settings as django_settings
 from django.db import models, transaction
@@ -16,6 +17,7 @@ from reportlab.lib.units import cm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -30,12 +32,13 @@ from accounts.permissions import (
 from .models import (
     Customer, Prospect, Proposal, Contract, ProspectActivity, WinLossReason,
     ProspectMessage, ClientOnboarding, PartnerCommission,
-    Service, ProposalService,
+    Service, ProposalService, ProposalPaymentPlan,
     ContractService, ContractPaymentPlan,
 )
 from .serializers import (
     CustomerSerializer, ProspectSerializer,
     ProposalSerializer, ContractSerializer,
+    ProposalPaymentPlanSerializer,
     ProspectActivitySerializer, WinLossReasonSerializer,
     WebsiteLeadSerializer, ProspectMessageSerializer,
     ClientOnboardingInternalSerializer,
@@ -72,6 +75,20 @@ ADVANCED_FUNNEL_STATUSES = (
 # estas ViewSets — vivem em views_public.py / n8n_views.py com auth própria, e
 # ficam INTACTOS.
 CommercialSectorAccess = HasSectorAccess('comercial')
+
+# ─── B2 · Trava pós-fechamento da proposta (R1, arquitetura §2.7-a) ──────────
+# Uma proposta approved/converted registra o REALIZADO — reescrevê-la por
+# PATCH/PUT apagaria o fechado (comissão, F4, indicador de desconto leem
+# total_value). Campos comerciais ficam travados para TODOS os roles; campos
+# não-comerciais (notes, terms, valid_until...) seguem editáveis por gestor,
+# com rastro (log_audit proposal_locked_update).
+LOCKED_PROPOSAL_STATUSES = ('approved', 'converted')
+COMMERCIAL_LOCKED_FIELDS = {
+    'status', 'total_value', 'payment_plan', 'service_ids',
+    'table_value', 'discount_margin_pct', 'inclusions',
+    'hours_estimated', 'hourly_rate', 'billing_type',
+    'prospect', 'customer',
+}
 
 
 def _apply_period_filter(queryset, request, field='created_at'):
@@ -1107,6 +1124,46 @@ class ProposalViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(status=prop_status)
         return queryset
 
+    def update(self, request, *args, **kwargs):
+        """[R1] Trava pós-fechamento (§2.7-a) — cobre PUT e PATCH.
+
+        Antes do B2 NÃO existia trava nenhuma: PATCH em proposta approved
+        retornava 200, reescrevia total_value via _enforce_commercial_total e
+        até regredia status. Agora:
+          (i) campos comerciais em approved/converted -> 403 para TODOS;
+          (ii) demais campos -> 403 para operator, 200 + audit para gestor;
+          (iii) fechamento é registrado APENAS pela action approve.
+        """
+        proposal = self.get_object()
+        if proposal.status in LOCKED_PROPOSAL_STATUSES:
+            touched = COMMERCIAL_LOCKED_FIELDS & set(request.data.keys())
+            if touched:
+                return Response(
+                    {'error': (
+                        f'Proposta fechada — campos comerciais travados: '
+                        f'{sorted(touched)}. Fechamento é registrado apenas '
+                        f'pela action approve.'
+                    )},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if getattr(request.user, 'role', None) not in ('manager', 'admin'):
+                return Response(
+                    {'error': 'Proposta fechada — edição requer gestor.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            # Gestor editando campos NÃO-comerciais (notes, terms, valid_until,
+            # assigned_to, title, description...) — permitido COM rastro:
+            log_audit(
+                request.user, 'proposal_locked_update', 'proposal',
+                resource_id=str(proposal.id),
+                details=(
+                    f'Edição pós-fechamento nos campos: '
+                    f'{sorted(request.data.keys())}'
+                ),
+                request=request,
+            )
+        return super().update(request, *args, **kwargs)
+
     def destroy(self, request, *args, **kwargs):
         proposal = self.get_object()
         # Remover arquivo do disco
@@ -1180,7 +1237,6 @@ class ProposalViewSet(viewsets.ModelViewSet):
             proposal.created_by_id == request.user.id
             and getattr(request.user, 'role', None) == 'operator'
         ):
-            from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied(
                 'Operadores não podem aprovar a própria proposta.'
             )
@@ -1189,6 +1245,15 @@ class ProposalViewSet(viewsets.ModelViewSet):
                 {'error': f'Proposta não pode ser aprovada (status atual: {proposal.status})'},
                 status=status.HTTP_400_BAD_REQUEST
             )
+        # [B2] Guard 3 — valida o payload de fechamento (R2), a recorrência
+        # (R7) e o PISO por role (D4/R6/R8). Read-only: roda ANTES do atomic,
+        # nada muda em caso de 400/403. Com table_value não-nulo o guard roda
+        # MESMO SEM payload (fechamento implícito, R6). None só para proposta
+        # legada sem payload — único caminho que não executa branch novo.
+        closing = self._validate_closing_payload(proposal, request)
+        if isinstance(closing, Response):
+            return closing
+
         # M2: núcleo atômico — a mudança de status e a garantia do Customer
         # commitam juntos (transação coerente). _ensure_customer_for_proposal
         # roda em SAVEPOINT (atomic aninhado) com seu próprio try/except: se a
@@ -1197,8 +1262,16 @@ class ProposalViewSet(viewsets.ModelViewSet):
         # NÃO é derrubada (H1). O select_for_update no prospect (dentro do
         # helper) continua intacto.
         with transaction.atomic():
+            update_fields = ['status', 'updated_at']
+            if closing is not None:
+                # [B2] Fechamento aplicado DENTRO do atomic e ANTES de
+                # _generate_commissions — comissão sai sobre o FECHADO.
+                self._apply_closing_payload(proposal, closing, request)
+                update_fields = [
+                    'status', 'total_value', 'closed_value_at', 'updated_at',
+                ]
             proposal.status = 'approved'
-            proposal.save(update_fields=['status', 'updated_at'])
+            proposal.save(update_fields=update_fields)
 
             # P0.1 (raiz do caminho feliz, doc 09 §T-E2E): garante o Customer do
             # prospect ANTES de qualquer efeito que dependa dele. Sem isso, o
@@ -1229,6 +1302,302 @@ class ProposalViewSet(viewsets.ModelViewSet):
 
         logger.info(f"Proposta {proposal.id} aprovada por {request.user.username}")
         return Response(ProposalSerializer(proposal).data)
+
+    def _validate_closing_payload(self, proposal, request):
+        """[B2 §2.3] Valida o fechamento e o piso — read-only, roda antes do atomic.
+
+        Retorna:
+          - None: proposta legada (table_value null) SEM payload — fluxo
+            atual byte a byte (nenhum branch novo executa);
+          - Response 400: payload estruturalmente inválido / reconciliação
+            R2 violada;
+          - dict normalizado {'closed_value', 'payment_plan_data',
+            'below_floor', 'recurring_changed', 'recurring_old',
+            'recurring_new', 'implicit'} para _apply_closing_payload.
+        Levanta PermissionDenied (403) para operator abaixo do piso (D4/R6)
+        ou alterando a mensalidade planejada no fechamento (R7/D2).
+        """
+        data = request.data if isinstance(request.data, dict) else {}
+        raw_closed = data.get('closed_value')
+        payment_plan_data = data.get('payment_plan')
+        has_payload = raw_closed is not None or payment_plan_data is not None
+
+        if not has_payload and proposal.table_value is None:
+            return None  # legada sem payload — comportamento atual intacto
+
+        plan = getattr(proposal, 'payment_plan', None)
+        role = getattr(request.user, 'role', None)
+        is_gestor = role in ('manager', 'admin')
+
+        closing = {
+            'payment_plan_data': None,
+            'below_floor': False,
+            'recurring_changed': False,
+            'recurring_old': None,
+            'recurring_new': None,
+            'implicit': not has_payload,
+        }
+
+        if has_payload:
+            # (a) validações estruturais — 400 para qualquer role
+            if raw_closed is None:
+                return Response(
+                    {'error': 'closed_value é obrigatório ao informar a forma final.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                closed_value = Decimal(str(raw_closed))
+            except (InvalidOperation, ValueError, TypeError):
+                closed_value = None
+            if (
+                closed_value is None
+                or not closed_value.is_finite()
+                or closed_value <= 0
+            ):
+                return Response(
+                    {'error': 'closed_value inválido.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            closing['closed_value'] = closed_value
+
+            if payment_plan_data is not None:
+                plan_serializer = ProposalPaymentPlanSerializer(
+                    data=payment_plan_data, partial=True,
+                )
+                if not plan_serializer.is_valid():
+                    return Response(
+                        plan_serializer.errors,
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                validated_plan = dict(plan_serializer.validated_data)
+
+                # (b) Reconciliação obrigatória valor × plano (R2): o
+                # one_time_amount da forma final determina o total_value —
+                # divergente do closed_value seria bypass do piso.
+                provided_amount = validated_plan.get('one_time_amount')
+                if (
+                    provided_amount is not None
+                    and Decimal(provided_amount) != closed_value
+                ):
+                    return Response(
+                        {'error': (
+                            'one_time_amount da forma final difere de '
+                            'closed_value — os dois devem ser iguais.'
+                        )},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                effective_plan_type = validated_plan.get('plan_type') or (
+                    plan.plan_type if plan is not None else 'one_time'
+                )
+                if effective_plan_type == 'recurring_only':
+                    return Response(
+                        {'error': (
+                            'Fechamento com closed_value não se aplica a '
+                            'Só Mensal — aprove sem payload.'
+                        )},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                # (b2) [R7] Guard da recorrência (D2: mensalidade SEM
+                # desconto): payload divergente do plano planejado só gestor.
+                if plan is not None and plan.plan_type in (
+                    'recurring_only', 'setup_plus_recurring',
+                ):
+                    planned_amount = Decimal(plan.recurring_amount or 0)
+                    planned_months = plan.recurring_duration_months or 0
+                    divergent = False
+                    payload_amount = validated_plan.get('recurring_amount')
+                    if (
+                        payload_amount is not None
+                        and Decimal(payload_amount) != planned_amount
+                    ):
+                        divergent = True
+                    payload_months = validated_plan.get(
+                        'recurring_duration_months',
+                    )
+                    if (
+                        payload_months is not None
+                        and int(payload_months) != int(planned_months)
+                    ):
+                        divergent = True
+                    if divergent:
+                        old_rec = {
+                            'recurring_amount': str(planned_amount),
+                            'recurring_duration_months': planned_months,
+                        }
+                        new_rec = {
+                            'recurring_amount': str(
+                                payload_amount if payload_amount is not None
+                                else planned_amount
+                            ),
+                            'recurring_duration_months': (
+                                int(payload_months)
+                                if payload_months is not None
+                                else planned_months
+                            ),
+                        }
+                        if not is_gestor:
+                            log_audit(
+                                request.user,
+                                'proposal_recurring_change_denied', 'proposal',
+                                resource_id=str(proposal.id),
+                                details=(
+                                    'Fechamento tentou alterar a mensalidade '
+                                    'planejada (D2) sem perfil de gestor.'
+                                ),
+                                old_value=old_rec, new_value=new_rec,
+                                request=request,
+                            )
+                            raise PermissionDenied(
+                                'Mensalidade planejada não pode ser alterada '
+                                'no fechamento por operador — requer gestor.'
+                            )
+                        closing['recurring_changed'] = True
+                        closing['recurring_old'] = old_rec
+                        closing['recurring_new'] = new_rec
+
+                closing['payment_plan_data'] = validated_plan
+            else:
+                # closed_value sem forma nova aplica sobre o plano EFETIVO —
+                # que não pode ser Só Mensal (§2.3-b no plano efetivo).
+                if plan is not None and plan.plan_type == 'recurring_only':
+                    return Response(
+                        {'error': (
+                            'Fechamento com closed_value não se aplica a '
+                            'Só Mensal — aprove sem payload.'
+                        )},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+        else:
+            # (d) [R6] Fechamento implícito: proposta COM tabela aprovada sem
+            # payload fecha no valor corrente — piso validado, closed_value_at
+            # setado, audit emitido. Badge/avg_discount_pct nunca ficam cegos.
+            closing['closed_value'] = proposal.total_value or Decimal('0')
+
+        # (c) [R6/R8] Guard do piso sobre o valor EFETIVO — roda em TODO
+        # approve de proposta com tabela, com ou sem payload. Rebaixar o valor
+        # por PATCH antes do approve NÃO contorna o piso.
+        floor = proposal.floor_value
+        if floor is not None and closing['closed_value'] < floor:
+            closing['below_floor'] = True
+            if not is_gestor:
+                log_audit(
+                    request.user, 'proposal_close_below_floor_denied',
+                    'proposal', resource_id=str(proposal.id),
+                    details=(
+                        f'Approve abaixo do piso autorizado (R$ {floor}) '
+                        f'negado para role={role}.'
+                    ),
+                    old_value={
+                        'table_value': str(proposal.table_value),
+                        'floor_value': str(floor),
+                    },
+                    new_value={'closed_value': str(closing['closed_value'])},
+                    request=request,
+                )
+                raise PermissionDenied(
+                    f'Valor abaixo do piso autorizado (R$ {floor}) — '
+                    f'requer aprovação de um gestor.'
+                )
+
+        return closing
+
+    def _apply_closing_payload(self, proposal, closing, request):
+        """[B2 §2.4] Aplica o fechamento — DENTRO do atomic, ANTES das comissões.
+
+        Não persiste a proposal (o approve salva com update_fields) — só muda
+        a instância + o plano. Reusa _enforce_commercial_total como única
+        fonte da regra total_value = one_time_amount | 0.
+        """
+        user = request.user
+        old_total = proposal.total_value
+        plan = getattr(proposal, 'payment_plan', None)
+
+        if not closing['implicit']:
+            if closing['payment_plan_data'] is not None:
+                defaults = dict(closing['payment_plan_data'])
+                # one_time_amount SEMPRE ancorado no closed_value (R2:
+                # divergência já deu 400; ausência é forçada aqui).
+                defaults['one_time_amount'] = closing['closed_value']
+                if defaults.get('one_time_mode') == 'metade_entrega':
+                    defaults['final_on_delivery'] = True
+                plan, _created = ProposalPaymentPlan.objects.update_or_create(
+                    proposal=proposal, defaults=defaults,
+                )
+            elif plan is None:
+                plan = ProposalPaymentPlan.objects.create(
+                    proposal=proposal, plan_type='one_time',
+                    one_time_amount=closing['closed_value'],
+                )
+            else:
+                plan.one_time_amount = closing['closed_value']
+                plan.save()
+            # Mantém o cache da relação reversa coerente para
+            # _derive_project_type e para o ProposalSerializer da resposta.
+            proposal.payment_plan = plan
+            # Recalcula o total REUSANDO a regra existente (não duplicar):
+            tmp = {}
+            ProposalSerializer._enforce_commercial_total(tmp, {
+                'plan_type': plan.plan_type,
+                'one_time_amount': plan.one_time_amount,
+            })
+            proposal.total_value = tmp['total_value']
+
+        # Explícito E implícito: o fechamento fica datado (indicador D7).
+        proposal.closed_value_at = timezone.now()
+
+        # Rastro do caso Barter (57k -> 38k): TODO fechamento é auditado.
+        log_audit(
+            user, 'proposal_closed', 'proposal',
+            resource_id=str(proposal.id),
+            details=(
+                f'Fechamento registrado — R$ {closing["closed_value"]} '
+                + ('(implícito no valor corrente).' if closing['implicit']
+                   else '(payload do Fechar Negócio).')
+            ),
+            old_value={
+                'total_value': str(old_total),
+                'table_value': (
+                    str(proposal.table_value)
+                    if proposal.table_value is not None else None
+                ),
+            },
+            new_value={
+                'closed_value': str(closing['closed_value']),
+                'one_time_mode': getattr(plan, 'one_time_mode', '') or '',
+                'below_floor': closing['below_floor'],
+                'implicit': closing['implicit'],
+                'recurring_changed': closing['recurring_changed'],
+            },
+            request=request,
+        )
+        if closing['below_floor']:
+            log_audit(
+                user, 'proposal_closed_below_floor', 'proposal',
+                resource_id=str(proposal.id),
+                details=(
+                    f'Gestor aprovou fechamento abaixo do piso '
+                    f'(R$ {proposal.floor_value}).'
+                ),
+                old_value={
+                    'table_value': str(proposal.table_value),
+                    'floor_value': str(proposal.floor_value),
+                },
+                new_value={
+                    'closed_value': str(closing['closed_value']),
+                    'discount_pct': str(proposal.discount_pct),
+                },
+                request=request,
+            )
+        if closing['recurring_changed']:
+            log_audit(
+                user, 'proposal_recurring_changed_at_close', 'proposal',
+                resource_id=str(proposal.id),
+                details='Gestor alterou a mensalidade planejada no fechamento (D2).',
+                old_value=closing['recurring_old'],
+                new_value=closing['recurring_new'],
+                request=request,
+            )
 
     @staticmethod
     def _derive_project_type(plan):
@@ -1775,11 +2144,38 @@ class ProposalViewSet(viewsets.ModelViewSet):
             approved_count=Count('id'),
             approved_value=Sum('total_value'),
         )
+
+        # B2/D7 (mínimo): % médio de desconto das propostas FECHADAS no
+        # período — closed_value_at é setado pela action approve (fechamento
+        # explícito ou implícito R6), então o filtro cobre TODO fechamento de
+        # proposta com tabela. Só Mensal fica fora (sem componente one-time).
+        # KPIs completos ficam para a fase Dashboard.
+        closed_qs = all_props.filter(
+            closed_value_at__isnull=False,
+            table_value__isnull=False,
+            table_value__gt=0,
+        ).exclude(payment_plan__plan_type='recurring_only')
+        closed_qs = _apply_period_filter(closed_qs, request, field='closed_value_at')
+        discount_expr = models.ExpressionWrapper(
+            (
+                models.Value(Decimal('1'))
+                - models.F('total_value') / models.F('table_value')
+            ) * models.Value(Decimal('100')),
+            output_field=models.DecimalField(max_digits=8, decimal_places=2),
+        )
+        avg_discount = closed_qs.aggregate(
+            avg=models.Avg(discount_expr),
+        )['avg']
+
         return Response({
             'sent_count':     open_stats['pipeline_count'] or 0,
             'sent_value':     float(open_stats['pipeline_value'] or 0),
             'approved_count': approved_stats['approved_count'] or 0,
             'approved_value': float(approved_stats['approved_value'] or 0),
+            'avg_discount_pct': (
+                round(float(avg_discount), 2)
+                if avg_discount is not None else None
+            ),
         })
 
     @action(detail=True, methods=['post'], url_path='upload-pdf')

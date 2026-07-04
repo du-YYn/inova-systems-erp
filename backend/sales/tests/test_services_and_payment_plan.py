@@ -117,6 +117,21 @@ def proposal(db, admin_user, customer):
     )
 
 
+@pytest.fixture
+def draft_proposal(db, admin_user, customer):
+    """Proposta ainda EDITÁVEL (draft). Pós-B2 (trava R1, planejado×realizado)
+    uma proposta approved tem os campos comerciais (payment_plan/service_ids/
+    total_value...) travados por PATCH — os testes de sync aninhado usam uma
+    proposta aberta, que é o cenário real de edição."""
+    return Proposal.objects.create(
+        customer=customer, number='PROP-CAT-002',
+        title='Draft Proposal', proposal_type='software_dev',
+        billing_type='fixed', total_value=10000,
+        valid_until=timezone.now().date() + timedelta(days=30),
+        status='draft', created_by=admin_user,
+    )
+
+
 # ─── SERVICE CATALOG ─────────────────────────────────────────────────────────
 
 @pytest.mark.django_db
@@ -229,30 +244,34 @@ class TestProposalNested:
         assert prop.payment_plan.plan_type == 'setup_plus_recurring'
         assert str(prop.payment_plan.one_time_amount) == '5000.00'
 
-    def test_update_syncs_services_atomically(self, admin_client, proposal, service):
-        ProposalService.objects.create(proposal=proposal, service=service)
+    def test_update_syncs_services_atomically(
+        self, admin_client, draft_proposal, service,
+    ):
+        ProposalService.objects.create(proposal=draft_proposal, service=service)
         svc_new = Service.objects.create(code='new_svc2', name='New 2')
         response = admin_client.patch(
-            f'{self.url}{proposal.id}/',
+            f'{self.url}{draft_proposal.id}/',
             {'service_ids': [svc_new.id]}, format='json',
         )
         assert response.status_code == status.HTTP_200_OK
         # Sync: antigo deletado, novo adicionado
-        codes = [si.service.code for si in proposal.service_items.all()]
+        codes = [si.service.code for si in draft_proposal.service_items.all()]
         assert codes == ['new_svc2']
 
-    def test_update_with_nonexistent_service_id_ignored(self, admin_client, proposal):
+    def test_update_with_nonexistent_service_id_ignored(
+        self, admin_client, draft_proposal,
+    ):
         # Service.DoesNotExist narrow — ignora o id inválido, não quebra
         response = admin_client.patch(
-            f'{self.url}{proposal.id}/',
+            f'{self.url}{draft_proposal.id}/',
             {'service_ids': [99999]}, format='json',
         )
         assert response.status_code == status.HTTP_200_OK
-        assert proposal.service_items.count() == 0
+        assert draft_proposal.service_items.count() == 0
 
-    def test_update_payment_plan(self, admin_client, proposal):
+    def test_update_payment_plan(self, admin_client, draft_proposal):
         response = admin_client.patch(
-            f'{self.url}{proposal.id}/',
+            f'{self.url}{draft_proposal.id}/',
             {'payment_plan': {
                 'plan_type': 'one_time',
                 'one_time_amount': '10000',
@@ -262,8 +281,22 @@ class TestProposalNested:
             format='json',
         )
         assert response.status_code == status.HTTP_200_OK
-        proposal.refresh_from_db()
-        assert proposal.payment_plan.plan_type == 'one_time'
+        draft_proposal.refresh_from_db()
+        assert draft_proposal.payment_plan.plan_type == 'one_time'
+
+    def test_update_nested_em_proposta_approved_403(
+        self, admin_client, proposal,
+    ):
+        """B2/R1 (trava §2.7-a): proposta fechada tem payment_plan/service_ids
+        travados por PATCH para QUALQUER role — fechamento só pela action
+        approve."""
+        response = admin_client.patch(
+            f'{self.url}{proposal.id}/',
+            {'payment_plan': {'plan_type': 'one_time',
+                              'one_time_amount': '1'}},
+            format='json',
+        )
+        assert response.status_code == status.HTTP_403_FORBIDDEN
 
 
 # ─── CONVERT TO CONTRACT ──────────────────────────────────────────────────────

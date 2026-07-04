@@ -28,6 +28,7 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from core.models import AuditLog
+from finance.models import ClientCost
 from sales.models import (
     Customer, Prospect, Proposal, ProposalPaymentPlan,
 )
@@ -175,6 +176,10 @@ def _payload(prospect, **overrides):
 
 def _dec(value):
     return Decimal(str(value))
+
+
+def _approve_url(proposal):
+    return f'{PROPOSALS_URL}{proposal.id}/approve/'
 
 
 # ─── Criação (planejado) ─────────────────────────────────────────────────────
@@ -715,3 +720,653 @@ class TestValueFreezeR8:
         assert not AuditLog.objects.filter(
             action='proposal_value_changed', resource_id=str(p.id),
         ).exists()
+
+
+# ═══ B2 · Approve estendido — fechamento (Realizado) ═════════════════════════
+
+
+# ─── Approve com payload (fechamento explícito) ──────────────────────────────
+
+@pytest.mark.django_db
+class TestApproveComPayload:
+    def _proposta(self, prospect, user, margin='40'):
+        """Tabela 57000, margem 40% -> piso 34200 (payloads de 38000 passam)."""
+        return make_proposal(
+            prospect, user, plan_type='one_time', status='sent',
+            table_value=Decimal('57000'), discount_margin_pct=Decimal(margin),
+            total_value=Decimal('57000'),
+        )
+
+    def test_aplica_fechado_invariante_e_efeitos(
+        self, manager_client, prospect, admin_user, customer,
+    ):
+        """Invariante §2.3-b: total_value == one_time_amount == closed_value;
+        closed_value_at setado; comissão sobre o FECHADO; card -> coleta."""
+        p = self._proposta(prospect, admin_user)
+        payload = {
+            'closed_value': '38000.00',
+            'payment_plan': {
+                'plan_type': 'one_time',
+                'one_time_amount': '38000.00',
+                'one_time_mode': 'metade_entrega',
+                'split_start_pct': '50',
+                'one_time_method': 'pix',
+                'one_time_installments': 2,
+            },
+        }
+        r = manager_client.post(_approve_url(p), payload, format='json')
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.status == 'approved'
+        assert p.total_value == Decimal('38000.00')
+        assert p.payment_plan.one_time_amount == Decimal('38000.00')
+        assert p.payment_plan.one_time_mode == 'metade_entrega'
+        assert p.payment_plan.split_start_pct == Decimal('50')
+        assert p.payment_plan.final_on_delivery is True
+        assert p.closed_value_at is not None
+        assert _dec(r.data['discount_pct']) == Decimal('33.33')
+        assert _dec(r.data['total_value']) == Decimal('38000.00')
+        # Comissão 10% closer + 5% SDR sobre o FECHADO (38000)
+        costs = ClientCost.objects.filter(customer=customer).order_by('description')
+        assert [c.value for c in costs] == [
+            Decimal('3800.00'), Decimal('1900.00'),
+        ]
+        # Card do prospect -> Coleta de Dados
+        prospect.refresh_from_db()
+        assert prospect.status == 'coleta_de_dados'
+
+    def test_audit_proposal_closed_explicito(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._proposta(prospect, admin_user)
+        payload = {
+            'closed_value': '38000.00',
+            'payment_plan': {
+                'plan_type': 'one_time',
+                'one_time_amount': '38000.00',
+            },
+        }
+        r = manager_client.post(_approve_url(p), payload, format='json')
+        assert r.status_code == status.HTTP_200_OK, r.data
+        entry = AuditLog.objects.filter(
+            action='proposal_closed', resource_id=str(p.id),
+        ).first()
+        assert entry is not None
+        assert _dec(entry.old_value['total_value']) == Decimal('57000')
+        assert _dec(entry.new_value['closed_value']) == Decimal('38000')
+        assert entry.new_value['implicit'] is False
+
+    def test_closed_value_sem_payment_plan_aplica_no_plano_existente(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._proposta(prospect, admin_user)
+        r = manager_client.post(
+            _approve_url(p), {'closed_value': '40000.00'}, format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.total_value == Decimal('40000.00')
+        assert p.payment_plan.one_time_amount == Decimal('40000.00')
+        assert p.closed_value_at is not None
+
+    def test_closed_value_sem_plano_cria_plano_one_time(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = make_proposal(
+            prospect, admin_user, status='sent',
+            table_value=Decimal('57000'), discount_margin_pct=Decimal('40'),
+            total_value=Decimal('57000'),
+        )
+        r = manager_client.post(
+            _approve_url(p), {'closed_value': '40000.00'}, format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        plan = ProposalPaymentPlan.objects.get(proposal=p)
+        assert plan.plan_type == 'one_time'
+        assert plan.one_time_amount == Decimal('40000.00')
+        assert p.total_value == Decimal('40000.00')
+
+
+# ─── R2 · Reconciliação obrigatória valor × plano ────────────────────────────
+
+@pytest.mark.django_db
+class TestReconciliacaoR2:
+    def _proposta(self, prospect, user):
+        return make_proposal(
+            prospect, user, plan_type='one_time', status='sent',
+            table_value=Decimal('57000'), discount_margin_pct=Decimal('40'),
+            total_value=Decimal('57000'),
+        )
+
+    def test_one_time_amount_divergente_400_mesmo_gestor(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._proposta(prospect, admin_user)
+        payload = {
+            'closed_value': '38000.00',
+            'payment_plan': {
+                'plan_type': 'one_time', 'one_time_amount': '37000.00',
+            },
+        }
+        r = manager_client.post(_approve_url(p), payload, format='json')
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        p.refresh_from_db()
+        assert p.status == 'sent'
+        assert p.total_value == Decimal('57000')
+        assert p.closed_value_at is None
+
+    def test_one_time_amount_ausente_forcado_igual_closed_value(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._proposta(prospect, admin_user)
+        payload = {
+            'closed_value': '38000.00',
+            'payment_plan': {'plan_type': 'one_time', 'one_time_method': 'pix'},
+        }
+        r = manager_client.post(_approve_url(p), payload, format='json')
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.payment_plan.one_time_amount == Decimal('38000.00')
+        assert p.total_value == Decimal('38000.00')
+
+    def test_recurring_only_no_payload_de_fechamento_400(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._proposta(prospect, admin_user)
+        payload = {
+            'closed_value': '38000.00',
+            'payment_plan': {
+                'plan_type': 'recurring_only', 'recurring_amount': '3500.00',
+            },
+        }
+        r = manager_client.post(_approve_url(p), payload, format='json')
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        p.refresh_from_db()
+        assert p.status == 'sent'
+
+    def test_plano_existente_recurring_only_com_closed_value_400(
+        self, manager_client, prospect, admin_user,
+    ):
+        """closed_value explícito sobre plano Só Mensal sem forma nova -> 400
+        (§2.3-b aplica ao plano efetivo)."""
+        p = make_proposal(
+            prospect, admin_user, plan_type='recurring_only', status='sent',
+            total_value=Decimal('0'), one_time_amount=Decimal('0'),
+            recurring_amount=Decimal('3500'),
+        )
+        r = manager_client.post(
+            _approve_url(p), {'closed_value': '1000.00'}, format='json',
+        )
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        p.refresh_from_db()
+        assert p.status == 'sent'
+
+
+# ─── R7 · Guard da recorrência no fechamento (D2: mensalidade SEM desconto) ──
+
+@pytest.mark.django_db
+class TestRecorrenciaFechamentoR7:
+    def _setup_mensal(self, prospect, user):
+        """Setup 20000 (margem 30% -> piso 14000) + mensalidade 5000×12."""
+        return make_proposal(
+            prospect, user, plan_type='setup_plus_recurring', status='sent',
+            table_value=Decimal('20000'), discount_margin_pct=Decimal('30'),
+            total_value=Decimal('20000'),
+            recurring_amount=Decimal('5000'), recurring_duration_months=12,
+        )
+
+    def _payload(self, **plan_overrides):
+        plan = {
+            'plan_type': 'setup_plus_recurring',
+            'one_time_amount': '18000.00',
+        }
+        plan.update(plan_overrides)
+        return {'closed_value': '18000.00', 'payment_plan': plan}
+
+    def test_operator_rebaixa_mensalidade_403_plano_intacto(
+        self, operator_client, prospect, admin_user,
+    ):
+        p = self._setup_mensal(prospect, admin_user)
+        r = operator_client.post(
+            _approve_url(p), self._payload(recurring_amount='500.00'),
+            format='json',
+        )
+        assert r.status_code == status.HTTP_403_FORBIDDEN, r.data
+        p.refresh_from_db()
+        assert p.status == 'sent'
+        assert p.closed_value_at is None
+        assert p.payment_plan.recurring_amount == Decimal('5000')
+        assert AuditLog.objects.filter(
+            action='proposal_recurring_change_denied', resource_id=str(p.id),
+        ).exists()
+
+    def test_manager_rebaixa_mensalidade_200_com_audit(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._setup_mensal(prospect, admin_user)
+        r = manager_client.post(
+            _approve_url(p), self._payload(recurring_amount='500.00'),
+            format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.status == 'approved'
+        assert p.payment_plan.recurring_amount == Decimal('500.00')
+        entry = AuditLog.objects.filter(
+            action='proposal_recurring_changed_at_close', resource_id=str(p.id),
+        ).first()
+        assert entry is not None
+        assert _dec(entry.old_value['recurring_amount']) == Decimal('5000')
+        assert _dec(entry.new_value['recurring_amount']) == Decimal('500')
+
+    def test_recorrencia_igual_200_sem_audit_de_recorrencia(
+        self, operator_client, prospect, admin_user,
+    ):
+        p = self._setup_mensal(prospect, admin_user)
+        r = operator_client.post(
+            _approve_url(p),
+            self._payload(recurring_amount='5000.00', recurring_duration_months=12),
+            format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        assert not AuditLog.objects.filter(
+            action__in=[
+                'proposal_recurring_changed_at_close',
+                'proposal_recurring_change_denied',
+            ],
+            resource_id=str(p.id),
+        ).exists()
+
+    def test_payload_sem_campos_recorrentes_herda_planejado(
+        self, operator_client, prospect, admin_user,
+    ):
+        p = self._setup_mensal(prospect, admin_user)
+        r = operator_client.post(_approve_url(p), self._payload(), format='json')
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.payment_plan.recurring_amount == Decimal('5000')
+        assert p.payment_plan.recurring_duration_months == 12
+
+    def test_adicionar_recorrencia_em_one_time_puro_operator_200(
+        self, operator_client, prospect, admin_user,
+    ):
+        """one_time -> setup_plus_recurring ADICIONA valor (não é canal de
+        desconto): permitido para qualquer role."""
+        p = make_proposal(
+            prospect, admin_user, plan_type='one_time', status='sent',
+            table_value=Decimal('57000'), discount_margin_pct=Decimal('0'),
+            total_value=Decimal('57000'),
+        )
+        payload = {
+            'closed_value': '57000.00',
+            'payment_plan': {
+                'plan_type': 'setup_plus_recurring',
+                'one_time_amount': '57000.00',
+                'recurring_amount': '2000.00',
+                'recurring_duration_months': 12,
+            },
+        }
+        r = operator_client.post(_approve_url(p), payload, format='json')
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.payment_plan.plan_type == 'setup_plus_recurring'
+        assert p.payment_plan.recurring_amount == Decimal('2000.00')
+
+
+# ─── D4 · Guard do piso por role (com payload) ───────────────────────────────
+
+@pytest.mark.django_db
+class TestPisoD4:
+    def _proposta(self, prospect, user):
+        """Tabela 57000, margem 10% -> piso 51300."""
+        return make_proposal(
+            prospect, user, plan_type='one_time', status='sent',
+            table_value=Decimal('57000'), discount_margin_pct=Decimal('10'),
+            total_value=Decimal('57000'),
+        )
+
+    def _payload(self, value):
+        return {
+            'closed_value': value,
+            'payment_plan': {'plan_type': 'one_time', 'one_time_amount': value},
+        }
+
+    def test_operator_abaixo_do_piso_403_nada_muda(
+        self, operator_client, prospect, admin_user, customer,
+    ):
+        p = self._proposta(prospect, admin_user)
+        r = operator_client.post(
+            _approve_url(p), self._payload('38000.00'), format='json',
+        )
+        assert r.status_code == status.HTTP_403_FORBIDDEN, r.data
+        p.refresh_from_db()
+        assert p.status == 'sent'
+        assert p.closed_value_at is None
+        assert p.total_value == Decimal('57000')
+        assert p.payment_plan.one_time_amount == Decimal('57000')
+        assert ClientCost.objects.filter(customer=customer).count() == 0
+        assert AuditLog.objects.filter(
+            action='proposal_close_below_floor_denied', resource_id=str(p.id),
+        ).exists()
+
+    @pytest.mark.parametrize('client_fixture', [
+        'manager_client', 'admin_client',
+    ])
+    def test_gestor_abaixo_do_piso_200_com_audit(
+        self, request, prospect, admin_user, client_fixture,
+    ):
+        client = request.getfixturevalue(client_fixture)
+        p = self._proposta(prospect, admin_user)
+        r = client.post(_approve_url(p), self._payload('38000.00'), format='json')
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.status == 'approved'
+        assert p.total_value == Decimal('38000.00')
+        entry = AuditLog.objects.filter(
+            action='proposal_closed_below_floor', resource_id=str(p.id),
+        ).first()
+        assert entry is not None
+        assert _dec(entry.old_value['floor_value']) == Decimal('51300.00')
+        assert _dec(entry.new_value['closed_value']) == Decimal('38000')
+
+    def test_operator_no_piso_exato_200(
+        self, operator_client, prospect, admin_user,
+    ):
+        p = self._proposta(prospect, admin_user)
+        r = operator_client.post(
+            _approve_url(p), self._payload('51300.00'), format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.status == 'approved'
+        assert p.total_value == Decimal('51300.00')
+
+    def test_legada_sem_tabela_payload_sem_check_de_piso(
+        self, operator_client, prospect, admin_user,
+    ):
+        """Proposta legada (table_value null) + payload: fechamento explícito
+        sem validação de piso (não há piso)."""
+        p = make_proposal(
+            prospect, admin_user, plan_type='one_time', status='sent',
+            total_value=Decimal('10000'),
+        )
+        r = operator_client.post(
+            _approve_url(p), self._payload('5000.00'), format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.status == 'approved'
+        assert p.total_value == Decimal('5000.00')
+        assert p.closed_value_at is not None
+
+
+# ─── R6/R8 · Piso validado em TODO approve com tabela (sem payload) ──────────
+
+@pytest.mark.django_db
+class TestPisoSemPayloadR6:
+    def _proposta(self, prospect, user):
+        """Tabela 57000, margem 10% -> piso 51300; valor corrente = tabela."""
+        return make_proposal(
+            prospect, user, plan_type='one_time', status='sent',
+            table_value=Decimal('57000'), discount_margin_pct=Decimal('10'),
+            total_value=Decimal('57000'),
+        )
+
+    def _rebaixa_via_patch(self, manager_client, p):
+        r = manager_client.patch(
+            f'{PROPOSALS_URL}{p.id}/',
+            {'payment_plan': {'one_time_amount': '30000.00'}}, format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        assert AuditLog.objects.filter(
+            action='proposal_value_changed', resource_id=str(p.id),
+        ).exists()
+
+    def test_patch_rebaixado_nao_contorna_o_piso_no_approve(
+        self, manager_client, operator2_client, prospect, admin_user,
+    ):
+        """Ataque R6/R8: gestor PATCHa valor p/ abaixo do piso; operator chama
+        approve {} -> 403 (piso validado no valor EFETIVO), nada muda."""
+        p = self._proposta(prospect, admin_user)
+        self._rebaixa_via_patch(manager_client, p)
+        r = operator2_client.post(_approve_url(p), {}, format='json')
+        assert r.status_code == status.HTTP_403_FORBIDDEN, r.data
+        p.refresh_from_db()
+        assert p.status == 'sent'
+        assert p.closed_value_at is None
+        assert AuditLog.objects.filter(
+            action='proposal_close_below_floor_denied', resource_id=str(p.id),
+        ).exists()
+
+    def test_manager_approve_sem_payload_abaixo_do_piso_200_com_audits(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._proposta(prospect, admin_user)
+        self._rebaixa_via_patch(manager_client, p)
+        r = manager_client.post(_approve_url(p), {}, format='json')
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.status == 'approved'
+        assert p.closed_value_at is not None
+        assert p.total_value == Decimal('30000.00')
+        assert AuditLog.objects.filter(
+            action='proposal_closed_below_floor', resource_id=str(p.id),
+        ).exists()
+        closed = AuditLog.objects.filter(
+            action='proposal_closed', resource_id=str(p.id),
+        ).first()
+        assert closed is not None
+        assert closed.new_value['implicit'] is True
+
+    def test_approve_sem_payload_acima_do_piso_fechamento_implicito(
+        self, admin_client, prospect, admin_user,
+    ):
+        """R6: approve {} em proposta com tabela = fechamento implícito no
+        valor corrente — closed_value_at setado, discount_pct visível."""
+        p = self._proposta(prospect, admin_user)
+        r = admin_client.post(_approve_url(p), {}, format='json')
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.status == 'approved'
+        assert p.closed_value_at is not None
+        assert p.total_value == Decimal('57000')  # valor corrente preservado
+        assert _dec(r.data['discount_pct']) == Decimal('0.00')
+        closed = AuditLog.objects.filter(
+            action='proposal_closed', resource_id=str(p.id),
+        ).first()
+        assert closed is not None
+        assert closed.new_value['implicit'] is True
+
+
+# ─── R1 · Trava pós-fechamento ───────────────────────────────────────────────
+
+@pytest.mark.django_db
+class TestTravaPosFechamentoR1:
+    def _approved(self, prospect, user):
+        return make_proposal(
+            prospect, user, plan_type='one_time', status='approved',
+            table_value=Decimal('57000'), total_value=Decimal('38000'),
+        )
+
+    @pytest.mark.parametrize('client_fixture', [
+        'operator_client', 'manager_client', 'admin_client',
+    ])
+    @pytest.mark.parametrize('patch_body', [
+        {'total_value': '1.00'},
+        {'payment_plan': {'one_time_amount': '1.00'}},
+        {'status': 'negotiation'},
+        {'table_value': '1.00'},
+        {'service_ids': []},
+    ])
+    def test_campos_comerciais_travados_403_para_todos(
+        self, request, prospect, admin_user, client_fixture, patch_body,
+    ):
+        client = request.getfixturevalue(client_fixture)
+        p = self._approved(prospect, admin_user)
+        r = client.patch(f'{PROPOSALS_URL}{p.id}/', patch_body, format='json')
+        assert r.status_code == status.HTTP_403_FORBIDDEN, r.data
+        p.refresh_from_db()
+        assert p.status == 'approved'
+        assert p.total_value == Decimal('38000')
+        assert p.payment_plan.one_time_amount == Decimal('38000')
+
+    def test_nao_comercial_operator_403(
+        self, operator_client, prospect, admin_user,
+    ):
+        p = self._approved(prospect, admin_user)
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'notes': 'ajuste'}, format='json',
+        )
+        assert r.status_code == status.HTTP_403_FORBIDDEN, r.data
+
+    @pytest.mark.parametrize('client_fixture', [
+        'manager_client', 'admin_client',
+    ])
+    def test_nao_comercial_gestor_200_com_audit(
+        self, request, prospect, admin_user, client_fixture,
+    ):
+        client = request.getfixturevalue(client_fixture)
+        p = self._approved(prospect, admin_user)
+        r = client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'notes': 'ajuste operacional'},
+            format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.notes == 'ajuste operacional'
+        assert AuditLog.objects.filter(
+            action='proposal_locked_update', resource_id=str(p.id),
+        ).exists()
+
+
+# ─── Payload inválido ────────────────────────────────────────────────────────
+
+@pytest.mark.django_db
+class TestPayloadInvalido:
+    def _proposta(self, prospect, user):
+        return make_proposal(
+            prospect, user, plan_type='one_time', status='sent',
+            table_value=Decimal('57000'), discount_margin_pct=Decimal('40'),
+            total_value=Decimal('57000'),
+        )
+
+    def test_payment_plan_sem_closed_value_400(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._proposta(prospect, admin_user)
+        payload = {'payment_plan': {
+            'plan_type': 'one_time', 'one_time_amount': '38000.00',
+        }}
+        r = manager_client.post(_approve_url(p), payload, format='json')
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        assert 'closed_value' in str(r.data)
+
+    @pytest.mark.parametrize('bad_value', ['0', '-5', 'abc'])
+    def test_closed_value_invalido_400(
+        self, manager_client, prospect, admin_user, bad_value,
+    ):
+        p = self._proposta(prospect, admin_user)
+        r = manager_client.post(
+            _approve_url(p), {'closed_value': bad_value}, format='json',
+        )
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        p.refresh_from_db()
+        assert p.status == 'sent'
+
+    def test_entrada_maior_ou_igual_ao_total_400(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._proposta(prospect, admin_user)
+        payload = {
+            'closed_value': '38000.00',
+            'payment_plan': {
+                'plan_type': 'one_time',
+                'one_time_amount': '38000.00',
+                'one_time_mode': 'entrada_parcelas',
+                'one_time_entry_amount': '38000.00',
+            },
+        }
+        r = manager_client.post(_approve_url(p), payload, format='json')
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+
+
+# ─── Retrocompat · approve {} em proposta legada = fluxo atual ───────────────
+
+@pytest.mark.django_db
+class TestRetrocompatApproveLegado:
+    def test_approve_sem_payload_legada_fluxo_atual_intacto(
+        self, admin_client, prospect, admin_user, customer,
+    ):
+        """Proposta legada (table_value null): zero branch novo executa —
+        sem piso, closed_value_at null, comissão sobre total_value, sem
+        audits novos. Byte a byte o comportamento atual."""
+        p = make_proposal(
+            prospect, admin_user, plan_type='one_time', status='sent',
+            total_value=Decimal('10000'),
+        )
+        r = admin_client.post(_approve_url(p), {}, format='json')
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.status == 'approved'
+        assert p.closed_value_at is None
+        assert p.total_value == Decimal('10000')
+        costs = ClientCost.objects.filter(customer=customer).order_by('description')
+        assert [c.value for c in costs] == [
+            Decimal('1000.00'), Decimal('500.00'),
+        ]
+        prospect.refresh_from_db()
+        assert prospect.status == 'coleta_de_dados'
+        assert not AuditLog.objects.filter(
+            action__in=[
+                'proposal_closed', 'proposal_closed_below_floor',
+                'proposal_close_below_floor_denied',
+            ],
+            resource_id=str(p.id),
+        ).exists()
+
+
+# ─── D7 · avg_discount_pct no dashboard comercial ────────────────────────────
+
+@pytest.mark.django_db
+class TestAvgDiscountStats:
+    DASHBOARD_URL = f'{PROPOSALS_URL}dashboard/'
+
+    def test_avg_discount_pct_media_das_fechadas(
+        self, admin_client, prospect, admin_user,
+    ):
+        # Fechada com tabela: 57000 -> 38000 = 33.33% de desconto
+        p1 = make_proposal(
+            prospect, admin_user, plan_type='one_time', status='approved',
+            table_value=Decimal('57000'), total_value=Decimal('38000'),
+        )
+        p1.closed_value_at = timezone.now()
+        p1.save(update_fields=['closed_value_at'])
+        # Legada aprovada (sem tabela) — fora do cálculo
+        make_proposal(
+            prospect, admin_user, plan_type='one_time', status='approved',
+            total_value=Decimal('10000'),
+        )
+        # Só Mensal fechada — excluída (sem componente one-time)
+        p3 = make_proposal(
+            prospect, admin_user, plan_type='recurring_only', status='approved',
+            table_value=Decimal('10000'), total_value=Decimal('0'),
+            one_time_amount=Decimal('0'), recurring_amount=Decimal('3500'),
+        )
+        p3.closed_value_at = timezone.now()
+        p3.save(update_fields=['closed_value_at'])
+
+        r = admin_client.get(self.DASHBOARD_URL)
+        assert r.status_code == status.HTTP_200_OK, r.data
+        assert r.data['avg_discount_pct'] == pytest.approx(33.33, abs=0.01)
+
+    def test_avg_discount_pct_none_sem_fechadas_com_tabela(
+        self, admin_client, prospect, admin_user,
+    ):
+        make_proposal(
+            prospect, admin_user, plan_type='one_time', status='approved',
+            total_value=Decimal('10000'),
+        )
+        r = admin_client.get(self.DASHBOARD_URL)
+        assert r.status_code == status.HTTP_200_OK, r.data
+        assert r.data['avg_discount_pct'] is None
