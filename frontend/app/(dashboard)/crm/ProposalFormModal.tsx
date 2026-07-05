@@ -135,7 +135,7 @@ interface ProposalFormModalProps {
 
 // ─── Helpers ───────────────────────────────────────────────────────
 
-const EMPTY_PAYMENT_PLAN: PaymentPlanData = {
+export const EMPTY_PAYMENT_PLAN: PaymentPlanData = {
   plan_type: 'one_time',
   one_time_amount: '',
   one_time_method: '',
@@ -186,7 +186,7 @@ const INCLUSION_STATUS_OPTIONS: {
   },
 ];
 
-const ONE_TIME_MODES: { key: Exclude<OneTimeMode, ''>; label: string }[] = [
+export const ONE_TIME_MODES: { key: Exclude<OneTimeMode, ''>; label: string }[] = [
   { key: 'avista', label: 'À vista (PIX)' },
   { key: 'metade_entrega', label: '50% início + 50% na entrega' },
   { key: 'entrada_parcelas', label: 'Entrada + parcelas' },
@@ -194,7 +194,7 @@ const ONE_TIME_MODES: { key: Exclude<OneTimeMode, ''>; label: string }[] = [
   { key: 'cartao', label: 'Cartão de crédito' },
 ];
 
-const MODE_LABELS: Record<Exclude<OneTimeMode, ''>, string> = {
+export const MODE_LABELS: Record<Exclude<OneTimeMode, ''>, string> = {
   avista: 'À vista (PIX)',
   metade_entrega: '50% no início + 50% na entrega',
   entrada_parcelas: 'Entrada + parcelas',
@@ -203,7 +203,7 @@ const MODE_LABELS: Record<Exclude<OneTimeMode, ''>, string> = {
 };
 
 /** Coerência modo → método (contrato da arquitetura §1.2). */
-const MODE_TO_METHOD: Record<Exclude<OneTimeMode, ''>, PaymentPlanData['one_time_method']> = {
+export const MODE_TO_METHOD: Record<Exclude<OneTimeMode, ''>, PaymentPlanData['one_time_method']> = {
   avista: 'pix',
   metade_entrega: 'pix',
   entrada_parcelas: 'pix',
@@ -212,7 +212,7 @@ const MODE_TO_METHOD: Record<Exclude<OneTimeMode, ''>, PaymentPlanData['one_time
 };
 
 /** Proposta legada sem one_time_mode: deriva o modo do método existente. */
-const mapLegacyMethodToMode = (method?: string): OneTimeMode => {
+export const mapLegacyMethodToMode = (method?: string): OneTimeMode => {
   if (method === 'pix') return 'avista';
   if (method === 'boleto') return 'boleto';
   if (method === 'credit_card') return 'cartao';
@@ -230,7 +230,7 @@ const slugify = (text: string) =>
     .replace(/^_+|_+$/g, '')
     .slice(0, 50);
 
-const formatBRL = (value: string | number) =>
+export const formatBRL = (value: string | number) =>
   new Intl.NumberFormat('pt-BR', {
     style: 'currency', currency: 'BRL',
   }).format(Number(value || 0));
@@ -1371,7 +1371,7 @@ function PaymentSummary({ planType, tableValue, floorValue, paymentPlan }: {
  * - campos condicionais zerados quando o modo não os usa (normaliza estado
  *   antigo do plano).
  */
-function buildPaymentPlanPayload(
+export function buildPaymentPlanPayload(
   planType: PlanType,
   plan: PaymentPlanData,
   tableValue: string | null,
