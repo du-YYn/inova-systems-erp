@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState, useCallback } from 'react';
 import { X, Plus, Check, Package } from 'lucide-react';
 import { useToast } from '@/components/ui/Toast';
 import { Button } from '@/components/ui/Button';
+import { Sensitive } from '@/components/ui/Sensitive';
 import FocusTrap from '@/components/ui/FocusTrap';
 import api, { ApiError } from '@/lib/api';
 import { buildProposalDefaults } from '@/lib/proposalDefaults';
@@ -29,13 +30,39 @@ export interface ProposalServiceItem {
   service_default_recurrence?: string;
 }
 
+export type PlanType = 'one_time' | 'recurring_only' | 'setup_plus_recurring';
+
+/** Modos de cobrança do pagamento Único/Setup (D5). '' = legado. */
+export type OneTimeMode =
+  | ''
+  | 'avista'
+  | 'metade_entrega'
+  | 'entrada_parcelas'
+  | 'boleto'
+  | 'cartao';
+
+export type CardInterestMode = '' | 'sem' | 'com';
+
+/** Item de "O que está incluso" (D6). */
+export interface InclusionItem {
+  name: string;
+  status: 'incluso' | 'cliente_paga' | 'nao_tem';
+}
+
 export interface PaymentPlanData {
-  plan_type: 'one_time' | 'recurring_only' | 'setup_plus_recurring';
+  plan_type: PlanType;
   one_time_amount: string;
   one_time_method: '' | 'pix' | 'credit_card' | 'boleto';
   one_time_installments: number;
   one_time_first_due: string;
   one_time_notes: string;
+  // Planejado×Realizado (D5) — opcionais para não quebrar consumidores existentes
+  one_time_mode?: OneTimeMode;
+  one_time_entry_amount?: string;
+  split_start_pct?: string;
+  final_on_delivery?: boolean;
+  card_interest_mode?: CardInterestMode;
+  card_fee_pct?: string;
   recurring_amount: string;
   recurring_method: '' | 'pix' | 'credit_card' | 'boleto' | 'transfer';
   recurring_day_of_month: number | null;
@@ -56,6 +83,13 @@ export interface ExistingProposal {
   valid_until: string | null;
   notes: string;
   services?: ProposalServiceItem[];
+  // Planejado×Realizado — presentes só em backends pós-Parte 1
+  table_value?: string | null;
+  discount_margin_pct?: string;
+  inclusions?: InclusionItem[];
+  closed_value_at?: string | null;   // read-only
+  floor_value?: string | null;       // read-only, derivado
+  discount_pct?: string | null;      // read-only, derivado (null pré-fechamento)
   payment_plan?: {
     plan_type?: string;
     one_time_amount?: string | number;
@@ -63,6 +97,12 @@ export interface ExistingProposal {
     one_time_installments?: number;
     one_time_first_due?: string | null;
     one_time_notes?: string;
+    one_time_mode?: string;
+    one_time_entry_amount?: string | number;
+    split_start_pct?: string | number;
+    final_on_delivery?: boolean;
+    card_interest_mode?: string;
+    card_fee_pct?: string | number;
     recurring_amount?: string | number;
     recurring_method?: string;
     recurring_day_of_month?: number | null;
@@ -98,16 +138,85 @@ interface ProposalFormModalProps {
 const EMPTY_PAYMENT_PLAN: PaymentPlanData = {
   plan_type: 'one_time',
   one_time_amount: '',
-  one_time_method: 'pix',
+  one_time_method: '',
   one_time_installments: 1,
   one_time_first_due: '',
   one_time_notes: '',
+  one_time_mode: '',
+  one_time_entry_amount: '',
+  split_start_pct: '50',
+  final_on_delivery: false,
+  card_interest_mode: '',
+  card_fee_pct: '',
   recurring_amount: '',
   recurring_method: 'pix',
   recurring_day_of_month: 10,
   recurring_duration_months: 12,
   recurring_first_due: '',
   recurring_notes: '',
+};
+
+/** Lista padrão do "O que está incluso" (D6) — proposta nova. */
+const DEFAULT_INCLUSIONS: InclusionItem[] = [
+  { name: 'Servidor', status: 'incluso' },
+  { name: 'Domínio', status: 'incluso' },
+  { name: 'Suporte', status: 'incluso' },
+  { name: 'Treinamento', status: 'incluso' },
+];
+
+const INCLUSION_STATUS_OPTIONS: {
+  key: InclusionItem['status'];
+  label: string;
+  activeClass: string;
+}[] = [
+  {
+    key: 'incluso',
+    label: 'Incluso',
+    activeClass: 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700',
+  },
+  {
+    key: 'cliente_paga',
+    label: 'Cliente paga',
+    activeClass: 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-700',
+  },
+  {
+    key: 'nao_tem',
+    label: 'Não tem',
+    activeClass: 'bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300 border-gray-300 dark:border-gray-600',
+  },
+];
+
+const ONE_TIME_MODES: { key: Exclude<OneTimeMode, ''>; label: string }[] = [
+  { key: 'avista', label: 'À vista (PIX)' },
+  { key: 'metade_entrega', label: '50% início + 50% na entrega' },
+  { key: 'entrada_parcelas', label: 'Entrada + parcelas' },
+  { key: 'boleto', label: 'Boleto (até 12×)' },
+  { key: 'cartao', label: 'Cartão de crédito' },
+];
+
+const MODE_LABELS: Record<Exclude<OneTimeMode, ''>, string> = {
+  avista: 'À vista (PIX)',
+  metade_entrega: '50% no início + 50% na entrega',
+  entrada_parcelas: 'Entrada + parcelas',
+  boleto: 'Boleto parcelado',
+  cartao: 'Cartão de crédito',
+};
+
+/** Coerência modo → método (contrato da arquitetura §1.2). */
+const MODE_TO_METHOD: Record<Exclude<OneTimeMode, ''>, PaymentPlanData['one_time_method']> = {
+  avista: 'pix',
+  metade_entrega: 'pix',
+  entrada_parcelas: 'pix',
+  boleto: 'boleto',
+  cartao: 'credit_card',
+};
+
+/** Proposta legada sem one_time_mode: deriva o modo do método existente. */
+const mapLegacyMethodToMode = (method?: string): OneTimeMode => {
+  if (method === 'pix') return 'avista';
+  if (method === 'boleto') return 'boleto';
+  if (method === 'credit_card') return 'cartao';
+  return '';
 };
 
 const DURATION_PRESETS = [3, 6, 9, 12];
@@ -143,9 +252,16 @@ export default function ProposalFormModal({
   const [title, setTitle] = useState('');
   const [prospectId, setProspectId] = useState<string>('');
   const [selectedServiceIds, setSelectedServiceIds] = useState<number[]>([]);
-  const [totalValue, setTotalValue] = useState('');
   const [validUntil, setValidUntil] = useState('');
   const [notes, setNotes] = useState('');
+  // D1: nada pré-selecionado em proposta nova — campos de valores fechados até escolher.
+  const [planType, setPlanType] = useState<'' | PlanType>('');
+  // D2: valor de tabela + margem autorizada (piso calculado ao vivo).
+  const [tableValue, setTableValue] = useState('');
+  const [marginPct, setMarginPct] = useState('');
+  // D6: o que está incluso.
+  const [inclusions, setInclusions] = useState<InclusionItem[]>(DEFAULT_INCLUSIONS);
+  const [newInclusionName, setNewInclusionName] = useState('');
   const [paymentPlan, setPaymentPlan] = useState<PaymentPlanData>({ ...EMPTY_PAYMENT_PLAN });
 
   // Mini-form: criar serviço
@@ -180,26 +296,14 @@ export default function ProposalFormModal({
     if (open) loadServices();
   }, [open, loadServices]);
 
-  // REGRA DE NEGÓCIO: total_value da proposta = APENAS valor comercial one-time
-  // (setup / projeto único). Esse é o número que entra no pipeline comercial,
-  // aprovado_value, comissões etc.
-  //
-  // A mensalidade é INFORMATIVA na proposta (projeção de receita recorrente).
-  // Só vira receita de verdade quando o contrato é fechado/ativado — aí o
-  // Contract.monthly_value alimenta o MRR no Dashboard Financeiro e as faturas
-  // mensais são geradas no módulo Finance.
-  //
-  // - plan_type = one_time              → total = one_time_amount
-  // - plan_type = setup_plus_recurring  → total = one_time_amount (só setup)
-  // - plan_type = recurring_only        → total = 0 (não há venda one-time)
-  useEffect(() => {
-    const oneTime = Number(paymentPlan.one_time_amount || 0);
-    let commercialValue = 0;
-    if (paymentPlan.plan_type === 'one_time' || paymentPlan.plan_type === 'setup_plus_recurring') {
-      commercialValue = oneTime;
-    }
-    setTotalValue(commercialValue > 0 ? commercialValue.toFixed(2) : '');
-  }, [paymentPlan.plan_type, paymentPlan.one_time_amount]);
+  // Piso autorizado ao vivo (D4): tabela × (1 − margem/100).
+  const floorValue = useMemo(() => {
+    const table = Number(tableValue);
+    const margin = Number(marginPct || 0);
+    if (!tableValue || !isFinite(table) || table <= 0) return null;
+    if (!isFinite(margin) || margin < 0 || margin > 100) return null;
+    return table * (1 - margin / 100);
+  }, [tableValue, marginPct]);
 
   // Pré-selecionar serviços quando catálogo e presetProspect/prospect-selecionado estão disponíveis
   useEffect(() => {
@@ -216,6 +320,32 @@ export default function ProposalFormModal({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, services, presetProspect, prospectId, editingProposal]);
 
+  const hydratePlanFromProposal = useCallback((proposal: ExistingProposal) => {
+    const plan = proposal.payment_plan || {};
+    const mode = (plan.one_time_mode as OneTimeMode)
+      || mapLegacyMethodToMode(plan.one_time_method);
+    setPlanType((plan.plan_type as PlanType) || 'one_time');
+    setPaymentPlan({
+      ...EMPTY_PAYMENT_PLAN,
+      ...plan,
+      one_time_amount: String(plan.one_time_amount ?? ''),
+      recurring_amount: String(plan.recurring_amount ?? ''),
+      one_time_mode: mode,
+      one_time_entry_amount: String(plan.one_time_entry_amount ?? ''),
+      split_start_pct: String(plan.split_start_pct ?? '50'),
+      card_interest_mode: (plan.card_interest_mode as CardInterestMode)
+        || (mode === 'cartao' ? 'sem' : ''),
+      card_fee_pct: String(plan.card_fee_pct ?? ''),
+    } as PaymentPlanData);
+  }, []);
+
+  const hydratePlannedFieldsFromProposal = useCallback((proposal: ExistingProposal) => {
+    const hasTable = proposal.table_value !== null && proposal.table_value !== undefined;
+    setTableValue(hasTable ? String(proposal.table_value) : '');
+    setMarginPct(hasTable ? String(proposal.discount_margin_pct ?? '0') : '');
+    setInclusions(Array.isArray(proposal.inclusions) ? proposal.inclusions : []);
+  }, []);
+
   // Inicializar form quando abre
   useEffect(() => {
     if (!open) return;
@@ -223,35 +353,27 @@ export default function ProposalFormModal({
     if (editingProposal) {
       setTitle(editingProposal.title || '');
       setProspectId('');
-      setTotalValue(editingProposal.total_value || '');
       setValidUntil(editingProposal.valid_until || '');
       setNotes(editingProposal.notes || '');
       setSelectedServiceIds(
         (editingProposal.services || []).map(s => s.service),
       );
-      setPaymentPlan({
-        ...EMPTY_PAYMENT_PLAN,
-        ...(editingProposal.payment_plan || {}),
-        one_time_amount: String(editingProposal.payment_plan?.one_time_amount ?? ''),
-        recurring_amount: String(editingProposal.payment_plan?.recurring_amount ?? ''),
-      } as PaymentPlanData);
+      hydratePlannedFieldsFromProposal(editingProposal);
+      hydratePlanFromProposal(editingProposal);
 
       // Enriquecer com dados completos caso a lista não tenha services/payment_plan
+      // ou os campos novos do planejado (table_value/inclusions).
       const needsFetch =
         editingProposal.services === undefined ||
-        editingProposal.payment_plan === undefined;
+        editingProposal.payment_plan === undefined ||
+        editingProposal.table_value === undefined ||
+        editingProposal.inclusions === undefined;
       if (needsFetch) {
         api.get<ExistingProposal>(`/sales/proposals/${editingProposal.id}/`)
           .then(full => {
             setSelectedServiceIds((full.services || []).map(s => s.service));
-            if (full.payment_plan) {
-              setPaymentPlan({
-                ...EMPTY_PAYMENT_PLAN,
-                ...full.payment_plan,
-                one_time_amount: String(full.payment_plan.one_time_amount ?? ''),
-                recurring_amount: String(full.payment_plan.recurring_amount ?? ''),
-              } as PaymentPlanData);
-            }
+            hydratePlannedFieldsFromProposal(full);
+            if (full.payment_plan) hydratePlanFromProposal(full);
           })
           .catch(() => {/* silently ignore */});
       }
@@ -259,24 +381,32 @@ export default function ProposalFormModal({
       const defaults = buildProposalDefaults(presetProspect);
       setTitle(defaults.title);
       setProspectId(String(presetProspect.id));
-      setTotalValue(defaults.total_value);
       setValidUntil(defaults.valid_until);
       setNotes(defaults.notes);
       setSelectedServiceIds([]);
+      // Planejado abre valendo tabela: o valor do Closer vira o valor de tabela.
+      setPlanType('');
+      setTableValue(defaults.total_value);
+      setMarginPct('');
+      setInclusions(DEFAULT_INCLUSIONS.map(i => ({ ...i })));
       setPaymentPlan({ ...EMPTY_PAYMENT_PLAN });
     } else {
       setTitle('');
       setProspectId('');
-      setTotalValue('');
       setValidUntil('');
       setNotes('');
       setSelectedServiceIds([]);
+      setPlanType('');
+      setTableValue('');
+      setMarginPct('');
+      setInclusions(DEFAULT_INCLUSIONS.map(i => ({ ...i })));
       setPaymentPlan({ ...EMPTY_PAYMENT_PLAN });
     }
+    setNewInclusionName('');
     setShowNewServiceForm(false);
     setNewServiceName('');
     setNewServiceRecurrence('one_time');
-  }, [open, editingProposal, presetProspect]);
+  }, [open, editingProposal, presetProspect, hydratePlanFromProposal, hydratePlannedFieldsFromProposal]);
 
   // Pré-selecionar serviços do lead ao selecionar no dropdown (apenas nova)
   const handleProspectChange = (id: string) => {
@@ -286,7 +416,7 @@ export default function ProposalFormModal({
     if (!selected) return;
     const defaults = buildProposalDefaults(selected);
     setTitle(defaults.title);
-    setTotalValue(defaults.total_value);
+    setTableValue(defaults.total_value);
     setValidUntil(defaults.valid_until);
     setNotes(defaults.notes);
     // Pré-selecionar serviços do catálogo que batem com service_interest do lead
@@ -330,6 +460,48 @@ export default function ProposalFormModal({
     }
   };
 
+  // ── Inclusos (D6) ────────────────────────────────────────────────
+  const setInclusionStatus = (index: number, status: InclusionItem['status']) => {
+    setInclusions(prev => prev.map((item, i) => (i === index ? { ...item, status } : item)));
+  };
+
+  const removeInclusion = (index: number) => {
+    setInclusions(prev => prev.filter((_, i) => i !== index));
+  };
+
+  const handleAddInclusion = () => {
+    const name = newInclusionName.trim();
+    if (!name) {
+      toast.error('Informe o nome do item');
+      return;
+    }
+    if (name.length > 120) {
+      toast.error('Nome do item deve ter no máximo 120 caracteres');
+      return;
+    }
+    if (inclusions.some(i => i.name.toLowerCase() === name.toLowerCase())) {
+      toast.error('Este item já está na lista');
+      return;
+    }
+    setInclusions(prev => [...prev, { name, status: 'incluso' }]);
+    setNewInclusionName('');
+  };
+
+  // ── Modo de cobrança (D5) ────────────────────────────────────────
+  const handleModeChange = (mode: Exclude<OneTimeMode, ''>) => {
+    setPaymentPlan(p => ({
+      ...p,
+      one_time_mode: mode,
+      one_time_method: MODE_TO_METHOD[mode],
+      one_time_installments:
+        mode === 'avista' ? 1
+        : mode === 'metade_entrega' ? 2
+        : Math.max(1, p.one_time_installments || 1),
+      final_on_delivery: mode === 'metade_entrega',
+      card_interest_mode: mode === 'cartao' ? (p.card_interest_mode || 'sem') : '',
+    }));
+  };
+
   const handleDurationPreset = (months: number | 'custom') => {
     if (months === 'custom') {
       setPaymentPlan(p => ({ ...p, recurring_duration_months: p.recurring_duration_months || 1 }));
@@ -358,9 +530,17 @@ export default function ProposalFormModal({
       }
     }
     let billing_type: 'fixed' | 'monthly' = 'fixed';
-    if (paymentPlan.plan_type !== 'one_time') billing_type = 'monthly';
+    if (planType && planType !== 'one_time') billing_type = 'monthly';
     return { proposal_type, billing_type };
-  }, [selectedServiceIds, services, paymentPlan.plan_type]);
+  }, [selectedServiceIds, services, planType]);
+
+  const hasOneTimeComponent =
+    planType === 'one_time' || planType === 'setup_plus_recurring';
+  const hasRecurringComponent =
+    planType === 'recurring_only' || planType === 'setup_plus_recurring';
+  const oneTimeMode = paymentPlan.one_time_mode ?? '';
+  // Proposta legada em edição: sem valor de tabela registrado (fluxo antigo).
+  const isLegacyValues = !!editingProposal && tableValue === '';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -376,19 +556,80 @@ export default function ProposalFormModal({
       toast.error('Selecione o lead');
       return;
     }
+    if (!planType) {
+      toast.error('Escolha a forma de pagamento');
+      return;
+    }
+    if (hasOneTimeComponent) {
+      // Tabela + margem obrigatórios no fluxo novo; edição de legada
+      // (table_value null) pode seguir sem tabela — o backend não valida piso.
+      if (!isLegacyValues) {
+        if (!tableValue || Number(tableValue) <= 0) {
+          toast.error('Informe o valor de tabela (maior que zero)');
+          return;
+        }
+        if (!editingProposal && marginPct === '') {
+          toast.error('Informe a margem de desconto autorizada (use 0 se não houver)');
+          return;
+        }
+        const margin = Number(marginPct || 0);
+        if (!isFinite(margin) || margin < 0 || margin > 100) {
+          toast.error('Margem de desconto deve estar entre 0 e 100%');
+          return;
+        }
+        if (!oneTimeMode) {
+          toast.error('Escolha o modo de cobrança');
+          return;
+        }
+      }
+      if (oneTimeMode === 'entrada_parcelas') {
+        const entry = Number(paymentPlan.one_time_entry_amount || 0);
+        const total = Number(tableValue || paymentPlan.one_time_amount || 0);
+        if (!entry || entry <= 0) {
+          toast.error('Informe o valor da entrada');
+          return;
+        }
+        if (entry >= total) {
+          toast.error('Entrada deve ser menor que o valor total');
+          return;
+        }
+      }
+      if (oneTimeMode === 'metade_entrega') {
+        const split = Number(paymentPlan.split_start_pct || 0);
+        if (!(split > 0 && split <= 100)) {
+          toast.error('Percentual do início deve estar entre 0 (exclusivo) e 100');
+          return;
+        }
+      }
+      if (oneTimeMode === 'cartao' && !paymentPlan.card_interest_mode) {
+        toast.error('Informe se o cartão é com ou sem juros');
+        return;
+      }
+    }
 
     setSaving(true);
     try {
+      // Contrato da arquitetura §4.3: total_value NÃO é enviado — o backend
+      // calcula via _enforce_commercial_total. No planejado, one_time_amount
+      // abre valendo o valor de tabela.
       const body: Record<string, unknown> = {
         title: title.trim(),
         proposal_type: derivedFields.proposal_type,
         billing_type: derivedFields.billing_type,
         notes: notes,
         valid_until: validUntil,
-        total_value: totalValue || '0',
+        inclusions,
         service_ids: selectedServiceIds,
-        payment_plan: buildPaymentPlanPayload(paymentPlan),
+        payment_plan: buildPaymentPlanPayload(
+          planType,
+          paymentPlan,
+          hasOneTimeComponent && tableValue ? tableValue : null,
+        ),
       };
+      if (hasOneTimeComponent && tableValue) {
+        body.table_value = tableValue;
+        body.discount_margin_pct = marginPct === '' ? '0' : marginPct;
+      }
       if (!editingProposal && prospectId) {
         body.prospect = Number(prospectId);
       }
@@ -410,14 +651,6 @@ export default function ProposalFormModal({
   };
 
   if (!open) return null;
-
-  const showOneTimeBlock =
-    paymentPlan.plan_type === 'one_time' ||
-    paymentPlan.plan_type === 'setup_plus_recurring';
-  const showRecurringBlock =
-    paymentPlan.plan_type === 'recurring_only' ||
-    paymentPlan.plan_type === 'setup_plus_recurring';
-  const showInstallments = paymentPlan.one_time_method !== 'pix' && paymentPlan.one_time_method !== '';
 
   return (
     <div
@@ -474,7 +707,7 @@ export default function ProposalFormModal({
               </div>
             )}
 
-            {/* Título */}
+            {/* Título + Validade */}
             <div>
               <label className="label-input">Título *</label>
               <input
@@ -485,6 +718,18 @@ export default function ProposalFormModal({
                 className="input-field"
                 placeholder="Ex: Proposta Sistema Web + Automação — ACME Ltda"
               />
+            </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="label-input">Validade *</label>
+                <input
+                  type="date"
+                  required
+                  value={validUntil}
+                  onChange={e => setValidUntil(e.target.value)}
+                  className="input-field"
+                />
+              </div>
             </div>
 
             {/* Serviços */}
@@ -591,39 +836,82 @@ export default function ProposalFormModal({
               )}
             </div>
 
-            {/* Valor total (calculado) + Validade */}
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label className="label-input flex items-center gap-1.5">
-                  Valor Comercial (R$)
-                  <span className="text-[10px] font-normal text-gray-400 normal-case tracking-normal">
-                    setup — entra no pipeline
-                  </span>
-                </label>
+            {/* ── O que está incluso (D6) ───────────────────────────── */}
+            <div className="border-t border-gray-100 dark:border-gray-700 pt-5">
+              <p className="text-sm font-semibold text-gray-900 dark:text-gray-100 mb-1">
+                O que está incluso
+              </p>
+              <p className="text-xs text-gray-500 dark:text-gray-400 mb-3">
+                Deixa claro para o cliente o que faz parte da proposta.
+              </p>
+
+              <div className="border border-gray-200 dark:border-gray-700 rounded-lg divide-y divide-gray-100 dark:divide-gray-700">
+                {inclusions.length === 0 && (
+                  <p className="text-xs text-gray-400 px-3 py-3">
+                    Nenhum item registrado. Adicione abaixo.
+                  </p>
+                )}
+                {inclusions.map((item, idx) => (
+                  <div key={`${item.name}-${idx}`} className="flex items-center gap-2 px-3 py-2">
+                    <span className="flex-1 text-sm text-gray-700 dark:text-gray-200 truncate">
+                      {item.name}
+                    </span>
+                    <div className="flex gap-1" role="group" aria-label={`Status de ${item.name}`}>
+                      {INCLUSION_STATUS_OPTIONS.map(opt => {
+                        const active = item.status === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() => setInclusionStatus(idx, opt.key)}
+                            className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                              active
+                                ? opt.activeClass
+                                : 'bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 hover:bg-gray-50 dark:hover:bg-gray-700/50'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeInclusion(idx)}
+                      className="p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-md transition-colors"
+                      aria-label={`Remover ${item.name}`}
+                    >
+                      <X className="w-3.5 h-3.5 text-gray-400" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex gap-2 mt-2">
                 <input
                   type="text"
-                  readOnly
-                  value={totalValue ? formatBRL(totalValue) : 'R$ 0,00'}
-                  className="input-field bg-gray-100 dark:bg-gray-900/60 cursor-not-allowed text-gray-700 dark:text-gray-300 font-semibold"
-                  title="Valor comercial da proposta (setup/projeto único). A receita recorrente só vira MRR quando o contrato é ativado."
+                  value={newInclusionName}
+                  onChange={e => setNewInclusionName(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddInclusion();
+                    }
+                  }}
+                  maxLength={120}
+                  placeholder="Adicionar item (ex: Hospedagem, Manutenção…)"
+                  className="input-field text-sm flex-1"
                 />
-              </div>
-              <div>
-                <label className="label-input">Validade *</label>
-                <input
-                  type="date"
-                  required
-                  value={validUntil}
-                  onChange={e => setValidUntil(e.target.value)}
-                  className="input-field"
-                />
+                <Button type="button" variant="secondary" size="sm" onClick={handleAddInclusion}>
+                  <Plus className="w-3.5 h-3.5" /> Adicionar
+                </Button>
               </div>
             </div>
 
-            {/* ── Forma de Pagamento ────────────────────────────────── */}
+            {/* ── Forma de Pagamento (D1: nada pré-selecionado) ─────── */}
             <div className="border-t border-gray-100 dark:border-gray-700 pt-5">
               <p className="text-sm font-semibold text-gray-900 dark:text-gray-100 mb-3">
-                Forma de Pagamento
+                Forma de Pagamento *
               </p>
 
               <div className="grid grid-cols-3 gap-2 mb-4">
@@ -632,12 +920,12 @@ export default function ProposalFormModal({
                   { key: 'setup_plus_recurring', label: 'Setup + Mensal' },
                   { key: 'recurring_only', label: 'Só Mensal' },
                 ] as const).map(opt => {
-                  const active = paymentPlan.plan_type === opt.key;
+                  const active = planType === opt.key;
                   return (
                     <button
                       key={opt.key}
                       type="button"
-                      onClick={() => setPaymentPlan(p => ({ ...p, plan_type: opt.key }))}
+                      onClick={() => setPlanType(opt.key)}
                       className={`px-3 py-2.5 rounded-lg border text-sm font-medium transition-colors ${
                         active
                           ? 'bg-accent-gold text-white border-accent-gold'
@@ -650,72 +938,192 @@ export default function ProposalFormModal({
                 })}
               </div>
 
-              {/* Bloco One-Time / Setup */}
-              {showOneTimeBlock && (
+              {/* D1: campos de valores fechados até escolher a forma */}
+              {!planType && (
+                <p className="text-xs text-gray-400 dark:text-gray-500 mb-2">
+                  Escolha a forma de pagamento para liberar os campos de valores.
+                </p>
+              )}
+
+              {/* Bloco de valores do Único / Setup (D2: tabela + margem + piso) */}
+              {hasOneTimeComponent && (
                 <div className="space-y-3 mb-4 p-3 bg-gray-50 dark:bg-gray-900/40 rounded-lg">
                   <p className="text-xs font-semibold text-gray-700 dark:text-gray-300 uppercase tracking-wide">
-                    {paymentPlan.plan_type === 'one_time' ? 'Pagamento Único' : 'Setup'}
+                    {planType === 'one_time' ? 'Valores do Projeto' : 'Valores do Setup'}
                   </p>
+                  {isLegacyValues && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                      Proposta legada — sem valor de tabela registrado. Valor atual:{' '}
+                      <Sensitive>{formatBRL(paymentPlan.one_time_amount || 0)}</Sensitive>.
+                      Preencha tabela e margem para ativar o fluxo Planejado × Realizado.
+                    </p>
+                  )}
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="label-input">Valor (R$)</label>
+                      <label className="label-input">Valor de tabela (R$) {!isLegacyValues && '*'}</label>
                       <input
                         type="number"
                         step="0.01"
                         min="0"
-                        value={paymentPlan.one_time_amount}
-                        onChange={e => setPaymentPlan(p => ({ ...p, one_time_amount: e.target.value }))}
+                        value={tableValue}
+                        onChange={e => setTableValue(e.target.value)}
                         className="input-field"
                         placeholder="0,00"
                       />
                     </div>
                     <div>
-                      <label className="label-input">Forma</label>
-                      <select
-                        value={paymentPlan.one_time_method}
-                        onChange={e => {
-                          const method = e.target.value as PaymentPlanData['one_time_method'];
-                          setPaymentPlan(p => ({
-                            ...p,
-                            one_time_method: method,
-                            // PIX à vista = pagamento único; parcelas e data
-                            // da 1ª parcela perdem sentido. Resetamos para
-                            // não enviar lixo pro backend.
-                            one_time_installments: method === 'pix' ? 1 : p.one_time_installments,
-                            one_time_first_due: method === 'pix' ? '' : p.one_time_first_due,
-                          }));
-                        }}
-                        className="input-field bg-white dark:bg-gray-800"
-                      >
-                        <option value="pix">PIX (à vista)</option>
-                        <option value="credit_card">Cartão Parcelado</option>
-                        <option value="boleto">Boleto Parcelado</option>
-                      </select>
+                      <label className="label-input">Margem de desconto (%) {!isLegacyValues && '*'}</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        max="100"
+                        value={marginPct}
+                        onChange={e => setMarginPct(e.target.value)}
+                        className="input-field"
+                        placeholder="0"
+                      />
                     </div>
                   </div>
-                  {/* Na proposta declaramos apenas a INTENÇÃO de pagamento
-                      (método + parcelamento). A data efetiva é definida
-                      quando o contrato é fechado e o pagamento é confirmado
-                      no módulo Financeiro. */}
-                  {showInstallments && (
+                  {floorValue !== null && (
+                    <p className="text-xs text-gray-600 dark:text-gray-300">
+                      Piso autorizado:{' '}
+                      <Sensitive className="font-semibold text-gray-900 dark:text-gray-100">
+                        {formatBRL(floorValue)}
+                      </Sensitive>
+                      <span className="text-gray-400 dark:text-gray-500">
+                        {' '}— abaixo disso o fechamento exige um gestor
+                      </span>
+                    </p>
+                  )}
+
+                  {/* Modo de cobrança (D5) */}
+                  <div className="pt-1">
+                    <label className="label-input">Modo de cobrança {!isLegacyValues && '*'}</label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {ONE_TIME_MODES.map(m => {
+                        const active = oneTimeMode === m.key;
+                        return (
+                          <button
+                            key={m.key}
+                            type="button"
+                            onClick={() => handleModeChange(m.key)}
+                            className={`px-2.5 py-2 rounded-md text-xs font-medium text-left border transition-colors ${
+                              active
+                                ? 'bg-accent-gold/10 border-accent-gold/60 text-gray-900 dark:text-gray-100'
+                                : 'bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700/50'
+                            }`}
+                          >
+                            {m.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Campos condicionais por modo */}
+                  {oneTimeMode === 'metade_entrega' && (
                     <div>
-                      <label className="label-input">Parcelas</label>
-                      <select
-                        value={paymentPlan.one_time_installments}
-                        onChange={e => setPaymentPlan(p => ({ ...p, one_time_installments: Number(e.target.value) }))}
-                        className="input-field bg-white dark:bg-gray-800"
-                      >
-                        {Array.from({ length: 12 }).map((_, i) => (
-                          <option key={i + 1} value={i + 1}>{i + 1}x</option>
-                        ))}
-                      </select>
+                      <label className="label-input">% no início</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="1"
+                        max="100"
+                        value={paymentPlan.split_start_pct ?? '50'}
+                        onChange={e => setPaymentPlan(p => ({ ...p, split_start_pct: e.target.value }))}
+                        className="input-field w-32"
+                      />
+                      <p className="mt-1 text-[11px] text-gray-400 dark:text-gray-500">
+                        A parcela final vence no gatilho da <strong>entrega</strong> do projeto.
+                      </p>
+                    </div>
+                  )}
+
+                  {oneTimeMode === 'entrada_parcelas' && (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="label-input">Entrada (R$)</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={paymentPlan.one_time_entry_amount ?? ''}
+                          onChange={e => setPaymentPlan(p => ({ ...p, one_time_entry_amount: e.target.value }))}
+                          className="input-field"
+                          placeholder="0,00"
+                        />
+                      </div>
+                      <div>
+                        <label className="label-input">Parcelas restantes</label>
+                        <select
+                          value={paymentPlan.one_time_installments}
+                          onChange={e => setPaymentPlan(p => ({ ...p, one_time_installments: Number(e.target.value) }))}
+                          className="input-field bg-white dark:bg-gray-800"
+                        >
+                          {Array.from({ length: 12 }).map((_, i) => (
+                            <option key={i + 1} value={i + 1}>{i + 1}x</option>
+                          ))}
+                        </select>
+                      </div>
+                      <EntryInstallmentHint
+                        total={Number(tableValue || paymentPlan.one_time_amount || 0)}
+                        entry={Number(paymentPlan.one_time_entry_amount || 0)}
+                        installments={paymentPlan.one_time_installments || 1}
+                      />
+                    </div>
+                  )}
+
+                  {(oneTimeMode === 'boleto' || oneTimeMode === 'cartao') && (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="label-input">Parcelas</label>
+                        <select
+                          value={paymentPlan.one_time_installments}
+                          onChange={e => setPaymentPlan(p => ({ ...p, one_time_installments: Number(e.target.value) }))}
+                          className="input-field bg-white dark:bg-gray-800"
+                        >
+                          {Array.from({ length: 12 }).map((_, i) => (
+                            <option key={i + 1} value={i + 1}>{i + 1}x</option>
+                          ))}
+                        </select>
+                      </div>
+                      {oneTimeMode === 'cartao' && (
+                        <>
+                          <div>
+                            <label className="label-input">Juros</label>
+                            <select
+                              value={paymentPlan.card_interest_mode ?? ''}
+                              onChange={e => setPaymentPlan(p => ({
+                                ...p, card_interest_mode: e.target.value as CardInterestMode,
+                              }))}
+                              className="input-field bg-white dark:bg-gray-800"
+                            >
+                              <option value="sem">Sem juros (taxa nossa)</option>
+                              <option value="com">Com juros (repassa ao cliente)</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="label-input">Taxa da operadora (%)</label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={paymentPlan.card_fee_pct ?? ''}
+                              onChange={e => setPaymentPlan(p => ({ ...p, card_fee_pct: e.target.value }))}
+                              className="input-field"
+                              placeholder="Ex: 4.99"
+                            />
+                          </div>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
               )}
 
-              {/* Bloco Recorrente */}
-              {showRecurringBlock && (
+              {/* Bloco Recorrente (Setup+Mensal e Só Mensal — sem desconto, D2) */}
+              {hasRecurringComponent && (
                 <div className="space-y-3 p-3 bg-blue-50/50 dark:bg-blue-900/20 rounded-lg">
                   <p className="text-xs font-semibold text-blue-700 dark:text-blue-300 uppercase tracking-wide">
                     Mensalidade
@@ -812,14 +1220,23 @@ export default function ProposalFormModal({
                       )}
                     </div>
                   </div>
+                  {planType === 'setup_plus_recurring' && (
+                    <p className="text-[11px] text-blue-500 dark:text-blue-400">
+                      A mensalidade não tem desconto — a margem vale só para o setup.
+                    </p>
+                  )}
                 </div>
               )}
 
-              {/* Verificação soft do total */}
-              <PaymentSummary
-                totalValue={totalValue}
-                paymentPlan={paymentPlan}
-              />
+              {/* Resumo do plano */}
+              {planType && (
+                <PaymentSummary
+                  planType={planType}
+                  tableValue={tableValue}
+                  floorValue={floorValue}
+                  paymentPlan={paymentPlan}
+                />
+              )}
             </div>
 
             {/* Observações */}
@@ -839,7 +1256,7 @@ export default function ProposalFormModal({
             <Button type="button" variant="secondary" onClick={onClose}>
               Cancelar
             </Button>
-            <Button type="submit" loading={saving} onClick={handleSubmit}>
+            <Button type="submit" loading={saving} disabled={!planType} onClick={handleSubmit}>
               {editingProposal ? 'Atualizar' : 'Criar Proposta'}
             </Button>
           </div>
@@ -851,38 +1268,68 @@ export default function ProposalFormModal({
 
 // ─── Sub-components ─────────────────────────────────────────────────
 
-function PaymentSummary({ totalValue, paymentPlan }: {
-  totalValue: string; paymentPlan: PaymentPlanData;
+function EntryInstallmentHint({ total, entry, installments }: {
+  total: number; entry: number; installments: number;
 }) {
-  const oneTime = Number(paymentPlan.one_time_amount || 0);
+  if (!(total > 0) || !(entry > 0) || entry >= total || installments < 1) return null;
+  const perInstallment = (total - entry) / installments;
+  return (
+    <p className="col-span-2 text-[11px] text-gray-500 dark:text-gray-400">
+      Entrada de <Sensitive className="font-medium">{formatBRL(entry)}</Sensitive>
+      {' + '}{installments}× de{' '}
+      <Sensitive className="font-medium">{formatBRL(perInstallment)}</Sensitive>
+    </p>
+  );
+}
+
+function PaymentSummary({ planType, tableValue, floorValue, paymentPlan }: {
+  planType: PlanType;
+  tableValue: string;
+  floorValue: number | null;
+  paymentPlan: PaymentPlanData;
+}) {
+  const hasOneTime = planType === 'one_time' || planType === 'setup_plus_recurring';
+  const commercial = Number((hasOneTime && (tableValue || paymentPlan.one_time_amount)) || 0);
   const recurring = Number(paymentPlan.recurring_amount || 0);
   const months = paymentPlan.recurring_duration_months || 0;
-  const commercial = Number(totalValue || 0);
   const recurringTotal = recurring * months;
   const tcv = commercial + recurringTotal;
+  const mode = paymentPlan.one_time_mode ?? '';
 
-  if (oneTime === 0 && recurring === 0) return null;
+  if (commercial === 0 && recurring === 0) return null;
 
-  const showCommercial = paymentPlan.plan_type !== 'recurring_only' && oneTime > 0;
-  const showRecurring = paymentPlan.plan_type !== 'one_time' && recurring > 0 && months > 0;
+  const showCommercial = hasOneTime && commercial > 0;
+  const showRecurring = planType !== 'one_time' && recurring > 0 && months > 0;
 
   return (
     <div className="mt-3 text-xs rounded-md bg-gray-50 dark:bg-gray-900/40 text-gray-700 dark:text-gray-300 divide-y divide-gray-200 dark:divide-gray-700">
-      {/* Valor comercial — o que vai pro pipeline/aprovado_value */}
+      {/* Planejado — valor de tabela + piso + modo de cobrança */}
       {showCommercial && (
         <div className="px-3 py-2 space-y-1">
           <p className="font-semibold text-gray-800 dark:text-gray-200 flex items-center gap-1.5">
-            Valor comercial
+            Planejado
             <span className="text-[10px] font-normal text-gray-400 normal-case">
-              vai pro pipeline
+              {planType === 'one_time' ? 'valor do projeto' : 'valor do setup'} — vai pro pipeline
             </span>
           </p>
           <div className="flex justify-between">
-            <span>Setup</span>
-            <span className="tabular-nums font-semibold text-gray-900 dark:text-gray-100">
-              {formatBRL(oneTime)}
-            </span>
+            <span>Valor de tabela</span>
+            <Sensitive className="tabular-nums font-semibold text-gray-900 dark:text-gray-100">
+              {formatBRL(commercial)}
+            </Sensitive>
           </div>
+          {floorValue !== null && (
+            <div className="flex justify-between text-gray-500 dark:text-gray-400">
+              <span>Piso autorizado</span>
+              <Sensitive className="tabular-nums">{formatBRL(floorValue)}</Sensitive>
+            </div>
+          )}
+          {mode && (
+            <div className="flex justify-between text-gray-500 dark:text-gray-400">
+              <span>Modo de cobrança</span>
+              <span>{MODE_LABELS[mode]}</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -896,8 +1343,8 @@ function PaymentSummary({ totalValue, paymentPlan }: {
             </span>
           </p>
           <div className="flex justify-between">
-            <span>{months}× {formatBRL(recurring)}/mês</span>
-            <span className="tabular-nums">{formatBRL(recurringTotal)}</span>
+            <span>{months}× <Sensitive>{formatBRL(recurring)}</Sensitive>/mês</span>
+            <Sensitive className="tabular-nums">{formatBRL(recurringTotal)}</Sensitive>
           </div>
         </div>
       )}
@@ -906,7 +1353,7 @@ function PaymentSummary({ totalValue, paymentPlan }: {
       {showCommercial && showRecurring && (
         <div className="px-3 py-2 flex justify-between text-gray-500 dark:text-gray-400">
           <span>TCV estimado ({months} meses)</span>
-          <span className="tabular-nums">{formatBRL(tcv)}</span>
+          <Sensitive className="tabular-nums">{formatBRL(tcv)}</Sensitive>
         </div>
       )}
     </div>
@@ -915,13 +1362,38 @@ function PaymentSummary({ totalValue, paymentPlan }: {
 
 // ─── Payload builder ────────────────────────────────────────────────
 
-function buildPaymentPlanPayload(plan: PaymentPlanData) {
+/**
+ * Contrato §4.3 da arquitetura:
+ * - `one_time_amount` = valor de tabela no planejado (o fechado só muda no
+ *   FecharNegocio); em edição de legada mantém o valor existente.
+ * - método derivado do modo (avista|metade_entrega|entrada_parcelas → pix,
+ *   boleto → boleto, cartao → credit_card).
+ * - campos condicionais zerados quando o modo não os usa (normaliza estado
+ *   antigo do plano).
+ */
+function buildPaymentPlanPayload(
+  planType: PlanType,
+  plan: PaymentPlanData,
+  tableValue: string | null,
+) {
+  const isRecurringOnly = planType === 'recurring_only';
+  const mode: OneTimeMode = isRecurringOnly ? '' : (plan.one_time_mode ?? '');
+
   const out: Record<string, unknown> = {
-    plan_type: plan.plan_type,
-    one_time_amount: plan.one_time_amount || '0',
-    one_time_method: plan.one_time_method || '',
-    one_time_installments: plan.one_time_installments || 1,
+    plan_type: planType,
+    one_time_amount: isRecurringOnly ? '0' : ((tableValue ?? plan.one_time_amount) || '0'),
+    one_time_method: mode ? MODE_TO_METHOD[mode] : (isRecurringOnly ? '' : plan.one_time_method || ''),
+    one_time_installments:
+      mode === 'avista' ? 1
+      : mode === 'metade_entrega' ? 2
+      : (plan.one_time_installments || 1),
     one_time_notes: plan.one_time_notes || '',
+    one_time_mode: mode,
+    one_time_entry_amount: mode === 'entrada_parcelas' ? (plan.one_time_entry_amount || '0') : '0',
+    split_start_pct: mode === 'metade_entrega' ? (plan.split_start_pct || '50') : '50',
+    final_on_delivery: mode === 'metade_entrega',
+    card_interest_mode: mode === 'cartao' ? (plan.card_interest_mode || 'sem') : '',
+    card_fee_pct: mode === 'cartao' ? (plan.card_fee_pct || '0') : '0',
     recurring_amount: plan.recurring_amount || '0',
     recurring_method: plan.recurring_method || '',
     recurring_notes: plan.recurring_notes || '',
