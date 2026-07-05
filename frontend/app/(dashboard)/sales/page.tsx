@@ -16,6 +16,7 @@ import FocusTrap from '@/components/ui/FocusTrap';
 import api from '@/lib/api';
 import { Sensitive } from '@/components/ui/Sensitive';
 import { useDemoMode } from '@/components/ui/DemoContext';
+import FecharNegocioModal from '../crm/FecharNegocioModal';
 
 interface Proposal {
   id: number;
@@ -80,6 +81,9 @@ export default function SalesPage() {
   const [saving, setSaving] = useState(false);
   const [performingAction, setPerformingAction] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Proposal | null>(null);
+  // [R9] Aprovar passa pelo FecharNegocioModal compartilhado (CRM) — nenhum
+  // caminho do frontend chama POST /approve/ sem passar pelo modal.
+  const [closingProposal, setClosingProposal] = useState<Proposal | null>(null);
   const [formData, setFormData] = useState(EMPTY_FORM);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
@@ -128,7 +132,8 @@ export default function SalesPage() {
   const validateAll = () => {
     const e1 = validateField('title', formData.title);
     const e2 = validateField('customer', formData.customer);
-    const e3 = validateField('total_value', formData.total_value);
+    // [R9] Em edição o valor é readonly (só muda pelo fechamento) — não valida.
+    const e3 = editingProposal ? '' : validateField('total_value', formData.total_value);
     return !e1 && !e2 && !e3;
   };
 
@@ -188,7 +193,10 @@ export default function SalesPage() {
         billing_type: formData.billing_type, notes: formData.notes,
       };
       if (formData.customer) body.customer = Number(formData.customer);
-      if (formData.total_value) body.total_value = formData.total_value;
+      // [R9] PATCH não envia total_value: pós-B2 o backend congela o valor
+      // fora do draft (400 p/ operator) — o valor muda pelo fechamento
+      // (FecharNegocioModal) ou por um gestor. No create segue indo.
+      if (!editingProposal && formData.total_value) body.total_value = formData.total_value;
       if (formData.hours_estimated) body.hours_estimated = formData.hours_estimated;
       if (formData.hourly_rate) body.hourly_rate = formData.hourly_rate;
       if (formData.valid_until) body.valid_until = formData.valid_until;
@@ -207,13 +215,15 @@ export default function SalesPage() {
     }
   };
 
-  const handleAction = async (proposal: Proposal, action: 'send' | 'approve' | 'reject' | 'convert_to_contract') => {
+  // [R9] 'approve' saiu daqui: fechar negócio passa pelo FecharNegocioModal,
+  // que chama POST /approve/ com o payload de fechamento (Planejado × Realizado).
+  const handleAction = async (proposal: Proposal, action: 'send' | 'reject' | 'convert_to_contract') => {
     const actionKey = `${proposal.id}-${action}`;
     setPerformingAction(actionKey);
     try {
       await api.post(`/sales/proposals/${proposal.id}/${action}/`);
       const labels: Record<string, string> = {
-        send: 'Proposta enviada!', approve: 'Proposta aprovada!',
+        send: 'Proposta enviada!',
         reject: 'Proposta rejeitada.', convert_to_contract: 'Contrato criado!',
       };
       toast.success(labels[action]);
@@ -335,9 +345,9 @@ export default function SalesPage() {
                         )}
                         {['sent', 'viewed', 'discussion'].includes(p.status) && (
                           <>
-                            <button onClick={() => handleAction(p, 'approve')} disabled={!!performingAction}
-                              title="Aprovar"
-                              aria-label="Aprovar"
+                            <button onClick={() => setClosingProposal(p)} disabled={!!performingAction}
+                              title="Fechar negócio (aprovar)"
+                              aria-label="Fechar negócio (aprovar)"
                               className="p-1.5 text-gray-300 dark:text-gray-500 hover:text-emerald-600 transition-colors rounded-lg hover:bg-emerald-50 disabled:opacity-50">
                               <ThumbsUp className="w-4 h-4" />
                             </button>
@@ -357,9 +367,13 @@ export default function SalesPage() {
                             <ArrowRight className="w-4 h-4" />
                           </button>
                         )}
+                        {/* [R9] Trava visual pós-fechamento (espelha §2.7 do backend) */}
                         <button onClick={() => openEditModal(p)}
                           aria-label="Editar"
-                          className="p-1.5 text-gray-300 dark:text-gray-500 hover:text-accent-gold transition-colors rounded-lg hover:bg-accent-gold/5">
+                          disabled={['approved', 'converted'].includes(p.status)}
+                          title={['approved', 'converted'].includes(p.status)
+                            ? 'Proposta fechada — edição comercial travada' : 'Editar'}
+                          className="p-1.5 text-gray-300 dark:text-gray-500 hover:text-accent-gold transition-colors rounded-lg hover:bg-accent-gold/5 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-gray-300">
                           <Edit className="w-4 h-4" />
                         </button>
                         <button onClick={() => setConfirmDelete(p)}
@@ -445,14 +459,31 @@ export default function SalesPage() {
                 </FormField>
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <FormField label="Valor Total (R$)" required error={errors.total_value}>
-                  {(props) => (
-                    <input type="number" step="0.01" {...props} value={formData.total_value}
-                      onChange={(e) => { setFormData({ ...formData, total_value: e.target.value }); setErrors(prev => ({ ...prev, total_value: '' })); }}
-                      onBlur={() => validateField('total_value', formData.total_value)}
-                      className={`input-field ${isDemoMode ? 'sensitive-blur' : ''}`} />
-                  )}
-                </FormField>
+                {editingProposal ? (
+                  /* [R9] Valor readonly em edição: pós-B2 o backend congela o
+                     valor fora do draft — muda pelo fechamento (Fechar Negócio)
+                     ou por um gestor. */
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1.5">
+                      Valor Total (R$)
+                    </label>
+                    <p className="input-field bg-gray-50 dark:bg-gray-700/40 text-gray-500 dark:text-gray-400 cursor-not-allowed tabular-nums">
+                      <Sensitive>{formData.total_value ? formatCurrency(formData.total_value) : '—'}</Sensitive>
+                    </p>
+                    <p className="mt-1 text-[11px] text-gray-400 dark:text-gray-500">
+                      O valor muda pelo fechamento (Fechar Negócio).
+                    </p>
+                  </div>
+                ) : (
+                  <FormField label="Valor Total (R$)" required error={errors.total_value}>
+                    {(props) => (
+                      <input type="number" step="0.01" {...props} value={formData.total_value}
+                        onChange={(e) => { setFormData({ ...formData, total_value: e.target.value }); setErrors(prev => ({ ...prev, total_value: '' })); }}
+                        onBlur={() => validateField('total_value', formData.total_value)}
+                        className={`input-field ${isDemoMode ? 'sensitive-blur' : ''}`} />
+                    )}
+                  </FormField>
+                )}
                 <FormField label="Validade">
                   {(props) => (
                     <input type="date" {...props} value={formData.valid_until}
@@ -480,6 +511,14 @@ export default function SalesPage() {
           </FocusTrap>
         </div>
       )}
+
+      {/* [R9] Fechar Negócio (Realizado) — mesmo modal do CRM */}
+      <FecharNegocioModal
+        open={!!closingProposal}
+        proposal={closingProposal}
+        onClose={() => setClosingProposal(null)}
+        onSuccess={fetchData}
+      />
 
       <ConfirmDialog
         open={!!confirmDelete}
