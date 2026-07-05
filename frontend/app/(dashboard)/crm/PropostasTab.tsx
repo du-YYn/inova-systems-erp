@@ -15,6 +15,7 @@ import { Badge } from '@/components/ui/Badge';
 import { Sensitive } from '@/components/ui/Sensitive';
 import api from '@/lib/api';
 import ProposalFormModal from './ProposalFormModal';
+import FecharNegocioModal, { DiscountBadge } from './FecharNegocioModal';
 
 interface Proposal {
   id: number;
@@ -26,6 +27,12 @@ interface Proposal {
   proposal_type: string;
   billing_type: string;
   total_value: string;
+  // Planejado × Realizado (presentes em backends pós-Parte 1)
+  table_value?: string | null;
+  discount_margin_pct?: string;
+  closed_value_at?: string | null;
+  floor_value?: string | null;
+  discount_pct?: string | null;
   status: string;
   valid_until: string | null;
   notes: string;
@@ -120,6 +127,8 @@ export default function PropostasTab() {
   const [editingProposal, setEditingProposal] = useState<Proposal | null>(null);
   const [performingAction, setPerformingAction] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Proposal | null>(null);
+  // Fechamento (Realizado): aprovar passa SEMPRE pelo FecharNegocioModal.
+  const [closingProposal, setClosingProposal] = useState<Proposal | null>(null);
   const [sortField, setSortField] = useState<'number' | 'title' | 'value' | 'status' | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
@@ -197,13 +206,15 @@ export default function PropostasTab() {
     setShowModal(true);
   };
 
-  const handleAction = async (proposal: Proposal, action: 'send' | 'approve' | 'reject') => {
+  // 'approve' saiu daqui: fechar negócio passa pelo FecharNegocioModal,
+  // que chama POST /approve/ com o payload de fechamento (Planejado × Realizado).
+  const handleAction = async (proposal: Proposal, action: 'send' | 'reject') => {
     const actionKey = `${proposal.id}-${action}`;
     setPerformingAction(actionKey);
     try {
       await api.post(`/sales/proposals/${proposal.id}/${action}/`);
       const labels: Record<string, string> = {
-        send: 'Proposta enviada!', approve: 'Proposta aprovada!',
+        send: 'Proposta enviada!',
         reject: 'Proposta rejeitada.',
       };
       toast.success(labels[action]);
@@ -339,7 +350,10 @@ export default function PropostasTab() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-sm font-semibold text-gray-900 dark:text-gray-100 tabular-nums">
-                      <Sensitive>{p.total_value ? formatCurrency(p.total_value) : '—'}</Sensitive>
+                      <div className="flex items-center gap-1.5">
+                        <Sensitive>{p.total_value ? formatCurrency(p.total_value) : '—'}</Sensitive>
+                        <DiscountBadge status={p.status} discountPct={p.discount_pct} />
+                      </div>
                     </td>
                     <td className="px-4 py-3">
                       <Badge variant={statusBadge[p.status] || 'neutral'}>
@@ -360,9 +374,9 @@ export default function PropostasTab() {
                         )}
                         {['sent', 'viewed', 'negotiation'].includes(p.status) && (
                           <>
-                            <button onClick={() => handleAction(p, 'approve')} disabled={!!performingAction}
-                              title="Aprovar"
-                              aria-label="Aprovar"
+                            <button onClick={(e) => { e.stopPropagation(); setClosingProposal(p); }} disabled={!!performingAction}
+                              title="Fechar negócio (aprovar)"
+                              aria-label="Fechar negócio (aprovar)"
                               className="p-1.5 text-gray-300 hover:text-emerald-600 transition-colors rounded-lg hover:bg-emerald-50 disabled:opacity-50">
                               <ThumbsUp className="w-4 h-4" />
                             </button>
@@ -410,9 +424,13 @@ export default function PropostasTab() {
                             <Eye className="w-3 h-3" /> {p.view_count}
                           </span>
                         )}
+                        {/* Trava visual pós-fechamento (espelha §2.7 do backend) */}
                         <button onClick={() => openEditModal(p)}
                           aria-label="Editar"
-                          className="p-1.5 text-gray-300 hover:text-accent-gold transition-colors rounded-lg hover:bg-accent-gold/5">
+                          disabled={['approved', 'converted'].includes(p.status)}
+                          title={['approved', 'converted'].includes(p.status)
+                            ? 'Proposta fechada — edição comercial travada' : 'Editar'}
+                          className="p-1.5 text-gray-300 hover:text-accent-gold transition-colors rounded-lg hover:bg-accent-gold/5 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-gray-300">
                           <Edit className="w-4 h-4" />
                         </button>
                         <button onClick={() => setConfirmDelete(p)}
@@ -448,6 +466,14 @@ export default function PropostasTab() {
         prospects={prospects}
       />
 
+      {/* Fechar Negócio (Realizado): valor fechado + forma final → approve */}
+      <FecharNegocioModal
+        open={!!closingProposal}
+        proposal={closingProposal}
+        onClose={() => setClosingProposal(null)}
+        onSuccess={fetchData}
+      />
+
       <ConfirmDialog
         open={!!confirmDelete}
         title="Excluir proposta"
@@ -475,7 +501,7 @@ export default function PropostasTab() {
                   <X className="w-5 h-5 text-gray-500" />
                 </button>
               </div>
-              <div className="mt-3">
+              <div className="mt-3 flex items-center gap-2">
                 <span className={`inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${
                   viewingProposal.status === 'approved' ? 'bg-green-100 text-green-800' :
                   viewingProposal.status === 'rejected' ? 'bg-red-100 text-red-800' :
@@ -484,6 +510,11 @@ export default function PropostasTab() {
                 }`}>
                   {statusLabels[viewingProposal.status] || viewingProposal.status}
                 </span>
+                {/* % de desconto do fechamento (Planejado × Realizado, D7) */}
+                <DiscountBadge
+                  status={viewingProposal.status}
+                  discountPct={viewingProposal.discount_pct}
+                />
               </div>
             </div>
 
@@ -656,10 +687,9 @@ export default function PropostasTab() {
                     </button>
                   )}
                   {['sent', 'viewed', 'negotiation'].includes(viewingProposal.status) && (
-                    <button onClick={() => { handleAction(viewingProposal, 'approve'); setViewingProposal(null); }}
-                      disabled={performingAction === `${viewingProposal.id}-approve`}
+                    <button onClick={() => { setClosingProposal(viewingProposal); setViewingProposal(null); }}
                       className="w-full flex items-center justify-center gap-2 py-2 bg-green-600 text-white rounded-lg text-sm font-medium hover:bg-green-700 disabled:opacity-50 transition-colors">
-                      <ThumbsUp className="w-4 h-4" /> Aprovar Proposta
+                      <ThumbsUp className="w-4 h-4" /> Fechar Negócio
                     </button>
                   )}
                   {['sent', 'viewed', 'negotiation'].includes(viewingProposal.status) && (
@@ -674,7 +704,10 @@ export default function PropostasTab() {
                   {/* Editar / Excluir */}
                   <div className="flex gap-2 pt-1">
                     <button onClick={() => { openEditModal(viewingProposal); setViewingProposal(null); }}
-                      className="flex-1 flex items-center justify-center gap-2 py-2 border border-gray-200 dark:border-gray-600 text-gray-600 dark:text-gray-300 rounded-lg text-sm font-medium hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors">
+                      disabled={['approved', 'converted'].includes(viewingProposal.status)}
+                      title={['approved', 'converted'].includes(viewingProposal.status)
+                        ? 'Proposta fechada — edição comercial travada' : undefined}
+                      className="flex-1 flex items-center justify-center gap-2 py-2 border border-gray-200 dark:border-gray-600 text-gray-600 dark:text-gray-300 rounded-lg text-sm font-medium hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
                       <Edit className="w-4 h-4" /> Editar
                     </button>
                     <button onClick={() => { setConfirmDelete(viewingProposal); setViewingProposal(null); }}

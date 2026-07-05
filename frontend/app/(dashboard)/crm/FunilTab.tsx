@@ -20,6 +20,7 @@ import { Sensitive } from '@/components/ui/Sensitive';
 import { useDemoMode } from '@/components/ui/DemoContext';
 import { MultiSelect } from '@/components/ui/MultiSelect';
 import ProposalFormModal from './ProposalFormModal';
+import FecharNegocioModal, { ClosableProposal } from './FecharNegocioModal';
 import { ChatModal } from '@/components/crm/ChatModal';
 import OnboardingLinkSection from '@/components/crm/OnboardingLinkSection';
 import api from '@/lib/api';
@@ -521,6 +522,11 @@ export default function FunilTab() {
   // Modal de proposta vinculada ao lead
   const [proposalModalProspect, setProposalModalProspect] = useState<Prospect | null>(null);
 
+  // Fechar Negócio (Realizado): aprovar a proposta do lead passa pelo
+  // FecharNegocioModal (mesmo componente da aba Propostas).
+  const [closingProposal, setClosingProposal] = useState<ClosableProposal | null>(null);
+  const [loadingClose, setLoadingClose] = useState(false);
+
   // Chat modal
   const [chatProspect, setChatProspect] = useState<Prospect | null>(null);
 
@@ -640,6 +646,31 @@ export default function FunilTab() {
   useEffect(() => { fetchProspects(); }, [fetchProspects]);
   // Always keep allProspects fresh for KPIs + pipeline
   useEffect(() => { fetchAllProspects(); }, [fetchAllProspects]);
+
+  // Localiza a proposta aprovável mais recente do lead e abre o modal do
+  // Realizado (FecharNegocioModal). O approve com payload é feito pelo modal.
+  const handleFecharNegocio = async (prospect: Prospect) => {
+    setLoadingClose(true);
+    try {
+      const data = await api.get<{ results?: ClosableProposal[] } | ClosableProposal[]>(
+        '/sales/proposals/', { page_size: '200' },
+      );
+      const list = Array.isArray(data) ? data : (data.results ?? []);
+      const approvable = list
+        .filter(p => p.prospect === prospect.id
+          && ['sent', 'viewed', 'negotiation'].includes(p.status))
+        .sort((a, b) => b.id - a.id);
+      if (approvable.length === 0) {
+        toast.warning('Nenhuma proposta aprovável para este lead — crie e envie a proposta primeiro.');
+        return;
+      }
+      setClosingProposal(approvable[0]);
+    } catch {
+      toast.error('Erro ao buscar as propostas do lead.');
+    } finally {
+      setLoadingClose(false);
+    }
+  };
 
   // Busca atividades sempre que um lead é aberto no drawer
   useEffect(() => {
@@ -2033,6 +2064,17 @@ export default function FunilTab() {
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  {/* Fechar Negócio: lead com proposta enviada fecha pelo modal
+                      do Realizado (valor fechado + forma final → approve) */}
+                  {viewingProspect.status === 'proposal' && (
+                    <button
+                      onClick={() => handleFecharNegocio(viewingProspect)}
+                      disabled={loadingClose}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-green-600 text-white rounded-lg text-sm font-medium hover:bg-green-700 disabled:opacity-50 transition-colors"
+                    >
+                      <CheckCircle className="w-3.5 h-3.5" /> Fechar Negócio
+                    </button>
+                  )}
                   <button
                     onClick={() => setProposalModalProspect(viewingProspect)}
                     className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
@@ -2523,6 +2565,18 @@ export default function FunilTab() {
         onClose={() => setProposalModalProspect(null)}
         onSuccess={() => fetchProspects()}
         presetProspect={proposalModalProspect}
+      />
+
+      {/* Fechar Negócio (Realizado) — aprovar move o card p/ Coleta de Dados */}
+      <FecharNegocioModal
+        open={!!closingProposal}
+        proposal={closingProposal}
+        onClose={() => setClosingProposal(null)}
+        onSuccess={() => {
+          setViewingProspect(null);
+          fetchProspects();
+          fetchAllProspects();
+        }}
       />
 
       {/* Confirm delete */}
