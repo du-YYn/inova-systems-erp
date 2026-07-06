@@ -3,6 +3,7 @@ import logging
 from django.conf import settings
 from django.db import transaction
 from rest_framework import serializers
+from core.audit import log_audit
 from core.logging_utils import mask_cpf_cnpj, mask_email, mask_phone
 from core.validators import validate_cpf, validate_cnpj
 from .models import (
@@ -10,6 +11,7 @@ from .models import (
     WinLossReason, ProspectMessage, ClientOnboarding,
     Service, ProposalService, ProposalPaymentPlan,
     ContractService, ContractPaymentPlan,
+    INCLUSION_STATUS_CHOICES,
 )
 
 logger = logging.getLogger(__name__)
@@ -344,9 +346,31 @@ class ProposalPaymentPlanSerializer(serializers.ModelSerializer):
             "plan_type",
             "one_time_amount", "one_time_method", "one_time_installments",
             "one_time_first_due", "one_time_notes",
+            "one_time_mode", "one_time_entry_amount", "split_start_pct",
+            "final_on_delivery", "card_interest_mode", "card_fee_pct",
             "recurring_amount", "recurring_method", "recurring_day_of_month",
             "recurring_duration_months", "recurring_first_due", "recurring_notes",
         ]
+
+    def validate(self, attrs):
+        """Validações leves dos modos do pagamento Único (D5)."""
+        mode = attrs.get('one_time_mode', '')
+        if mode == 'entrada_parcelas':
+            entry = attrs.get('one_time_entry_amount')
+            total = attrs.get('one_time_amount')
+            if entry is not None and total is not None and entry >= total:
+                raise serializers.ValidationError({
+                    'one_time_entry_amount': 'Entrada deve ser menor que o total.',
+                })
+        split = attrs.get('split_start_pct')
+        if split is not None and not (0 < split <= 100):
+            raise serializers.ValidationError({
+                'split_start_pct': 'Percentual do início deve estar entre 0 (exclusivo) e 100.',
+            })
+        if mode == 'metade_entrega':
+            # A parcela final do 50/50 vence no gatilho da entrega — sempre.
+            attrs['final_on_delivery'] = True
+        return attrs
 
 
 class ContractServiceSerializer(serializers.ModelSerializer):
@@ -441,6 +465,17 @@ class ProposalSerializer(serializers.ModelSerializer):
         choices=Proposal.BILLING_TYPE_CHOICES, required=False,
     )
     valid_until = serializers.DateField(required=False)
+    # Derivados do momento PLANEJADO × REALIZADO (properties do model):
+    # piso autorizado e % de desconto realizado — sempre read-only.
+    floor_value = serializers.DecimalField(
+        max_digits=12, decimal_places=2, read_only=True,
+    )
+    # max_digits=12 (como floor_value): com 6, um table_value digitado errado
+    # (500 em vez de 50.000) fechado a 57.000 gera -11300.00% e o DRF estoura
+    # decimal.InvalidOperation → 500 no approve e em todo GET (review ciclo 3).
+    discount_pct = serializers.DecimalField(
+        max_digits=12, decimal_places=2, read_only=True,
+    )
 
     # Mapa forma de pagamento (ProposalPaymentPlan.plan_type) → billing_type.
     # one_time → fixed (preço fechado); recorrências → monthly (mensal).
@@ -494,6 +529,12 @@ class ProposalSerializer(serializers.ModelSerializer):
             "hours_estimated",
             "hourly_rate",
             "total_value",
+            "table_value",
+            "discount_margin_pct",
+            "inclusions",
+            "closed_value_at",
+            "floor_value",
+            "discount_pct",
             "status",
             "valid_until",
             "notes",
@@ -514,7 +555,57 @@ class ProposalSerializer(serializers.ModelSerializer):
             "payment_plan",
             "service_ids",
         ]
-        read_only_fields = ["id", "number", "created_by", "created_by_name", "created_at", "updated_at"]
+        read_only_fields = [
+            "id", "number", "created_by", "created_by_name",
+            "created_at", "updated_at",
+            # Sistema: só a action approve grava o fechamento; derivados vêm
+            # das properties do model.
+            "closed_value_at", "floor_value", "discount_pct",
+            # Sistema (review ciclo 2): sent_at é a ÂNCORA do congelamento
+            # R4/R8 (sobrevive à regressão sent→draft do R3b) — gravável,
+            # permitia PATCH {'sent_at': null} por operator e destravava
+            # tabela/margem (colapso do piso D4). Só a action send grava.
+            # viewed_at/view_count/public_token idem: gravados pelo sistema
+            # (tracking público, upload/rotação de token), nunca pelo client.
+            "sent_at", "viewed_at", "view_count", "public_token",
+        ]
+
+    def validate_table_value(self, value):
+        if value is not None and value <= 0:
+            raise serializers.ValidationError(
+                'Valor de tabela deve ser maior que zero.'
+            )
+        return value
+
+    def validate_discount_margin_pct(self, value):
+        if value is not None and not (0 <= value <= 100):
+            raise serializers.ValidationError(
+                'Margem de desconto deve estar entre 0 e 100%.'
+            )
+        return value
+
+    def validate_inclusions(self, value):
+        """Lista [{name, status}] com status ∈ {incluso, cliente_paga, nao_tem}."""
+        if not isinstance(value, list):
+            raise serializers.ValidationError(
+                'inclusions deve ser uma lista de itens {name, status}.'
+            )
+        valid_statuses = {code for code, _label in INCLUSION_STATUS_CHOICES}
+        for item in value:
+            if not isinstance(item, dict):
+                raise serializers.ValidationError(
+                    'Cada item de inclusions deve ser um objeto {name, status}.'
+                )
+            name = item.get('name')
+            if not isinstance(name, str) or not name.strip() or len(name) > 120:
+                raise serializers.ValidationError(
+                    'Item de inclusions precisa de name (texto não vazio, máx. 120 caracteres).'
+                )
+            if item.get('status') not in valid_statuses:
+                raise serializers.ValidationError(
+                    "Status de inclusão inválido — use 'incluso', 'cliente_paga' ou 'nao_tem'."
+                )
+        return value
 
     def validate(self, attrs):
         # Em PATCH/partial update, customer/prospect podem não vir no payload,
@@ -526,6 +617,106 @@ class ProposalSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "É necessário informar um cliente ou um lead do funil."
             )
+
+        instance = self.instance
+
+        # (R3) Guard de transição de status: approved/converted SÓ pelas
+        # actions (/approve/, conversão) — que validam piso, self-approval e
+        # geram os efeitos (Customer, comissões, card). PATCH direto → 400.
+        if instance is not None and 'status' in attrs:
+            new_status = attrs['status']
+            if new_status != instance.status and new_status in ('approved', 'converted'):
+                raise serializers.ValidationError({
+                    'status': 'Transição para approved/converted só pela action '
+                              'correspondente (/approve/), que valida piso, '
+                              'self-approval e gera os efeitos.'
+                })
+            # (R3b — review ciclo 1) Regressão para draft reabriria a edição
+            # livre de tabela/margem/valores (colapso do piso D4): fora do
+            # draft -> draft só por gestor (com audit no update()).
+            if new_status == 'draft' and instance.status != 'draft':
+                req = self.context.get('request')
+                if getattr(getattr(req, 'user', None), 'role', None) not in (
+                    'manager', 'admin',
+                ):
+                    raise serializers.ValidationError({
+                        'status': 'Proposta enviada não volta para rascunho '
+                                  'por operador — requer gestor.'
+                    })
+
+        # (R4 + R8) Congelamento de valores planejados após deixar o draft.
+        # Keyed TAMBÉM em sent_at (review ciclo 1): regressão de status para
+        # draft (R3b, só gestor) NÃO destrava margem/valores para operator —
+        # o piso do planejado sobrevive ao replanejamento.
+        left_draft = instance is not None and (
+            instance.status != 'draft' or instance.sent_at is not None
+        )
+        if left_draft:
+            request = self.context.get('request')
+            role = getattr(getattr(request, 'user', None), 'role', None)
+            is_gestor = role in ('manager', 'admin')
+
+            if not is_gestor:
+                # (R4) tabela/margem: só gestor fora do draft
+                for field in ('table_value', 'discount_margin_pct'):
+                    if field in attrs and attrs[field] != getattr(instance, field):
+                        raise serializers.ValidationError({
+                            field: 'Após o envio, valor de tabela e margem só '
+                                   'podem ser alterados por um gestor.'
+                        })
+
+                # (R8) valor corrente: em proposta COM tabela, só gestor fora
+                # do draft (o piso é revalidado no approve — defesa dupla).
+                if instance.table_value is not None:
+                    if (
+                        'total_value' in attrs
+                        and attrs['total_value'] != instance.total_value
+                    ):
+                        raise serializers.ValidationError({
+                            'total_value': 'Após o envio, o valor só muda pelo '
+                                           'fechamento (Fechar Negócio) ou por um gestor.'
+                        })
+                    plan = getattr(instance, 'payment_plan', None)
+                    plan_attrs = attrs.get('payment_plan') or {}
+                    if plan is not None and plan_attrs:
+                        if (
+                            'one_time_amount' in plan_attrs
+                            and plan_attrs['one_time_amount'] != plan.one_time_amount
+                        ):
+                            raise serializers.ValidationError({
+                                'payment_plan': 'Após o envio, one_time_amount só '
+                                                'muda pelo fechamento ou por um gestor.'
+                            })
+                        if (
+                            'plan_type' in plan_attrs
+                            and plan_attrs['plan_type'] != plan.plan_type
+                        ):
+                            raise serializers.ValidationError({
+                                'payment_plan': 'Após o envio, a forma de pagamento '
+                                                'só muda pelo fechamento ou por um gestor.'
+                            })
+                        # (R8b — review ciclo 1) Mensalidade planejada (D2):
+                        # em plano recorrente com tabela, PATCH parcial de
+                        # recurring_* fora do draft não é canal de desconto.
+                        if plan.plan_type in (
+                            'recurring_only', 'setup_plus_recurring',
+                        ):
+                            for rec_field in (
+                                'recurring_amount',
+                                'recurring_duration_months',
+                            ):
+                                if (
+                                    rec_field in plan_attrs
+                                    and plan_attrs[rec_field]
+                                    != getattr(plan, rec_field)
+                                ):
+                                    raise serializers.ValidationError({
+                                        'payment_plan': (
+                                            'Após o envio, a mensalidade '
+                                            'planejada só pode ser alterada '
+                                            'por um gestor.'
+                                        )
+                                    })
         return attrs
 
     @staticmethod
@@ -584,16 +775,106 @@ class ProposalSerializer(serializers.ModelSerializer):
             )
         return proposal
 
+    @staticmethod
+    def _audit_str(value):
+        """Valores Decimal/None em dict JSON-serializável do AuditLog."""
+        return str(value) if value is not None else None
+
     def update(self, instance, validated_data):
         service_ids = validated_data.pop('service_ids', None)
         payment_plan_data = validated_data.pop('payment_plan', None)
-        self._enforce_commercial_total(validated_data, payment_plan_data)
+
+        # Snapshot pré-update para os audits R4/R8 (primeiros audits de update
+        # em Proposal — rastro do caso Barter 57k→38k).
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        old_status = instance.status
+        old_table_value = instance.table_value
+        old_margin_pct = instance.discount_margin_pct
+        old_total_value = instance.total_value
+        old_plan = getattr(instance, 'payment_plan', None)
+        old_one_time_amount = old_plan.one_time_amount if old_plan is not None else None
+        old_plan_type = old_plan.plan_type if old_plan is not None else None
+
+        # PATCH parcial do plano (review ciclo 1): completa plan_type e
+        # one_time_amount com o plano ATUAL antes do recálculo — sem isso,
+        # _enforce_commercial_total assumia plan_type='one_time' +
+        # one_time_amount=0 e ZERAVA total_value (ex.: PATCH só de
+        # recurring_amount corrompia base de comissão e discount_pct).
+        effective_plan_data = payment_plan_data
+        if payment_plan_data and old_plan is not None:
+            effective_plan_data = dict(payment_plan_data)
+            effective_plan_data.setdefault('plan_type', old_plan.plan_type)
+            effective_plan_data.setdefault(
+                'one_time_amount', old_plan.one_time_amount,
+            )
+        self._enforce_commercial_total(validated_data, effective_plan_data)
         proposal = super().update(instance, validated_data)
         if service_ids is not None:
             _sync_proposal_services(proposal, service_ids)
         if payment_plan_data is not None:
-            ProposalPaymentPlan.objects.update_or_create(
+            plan_obj, _created = ProposalPaymentPlan.objects.update_or_create(
                 proposal=proposal, defaults=payment_plan_data,
+            )
+        else:
+            plan_obj = old_plan
+        new_one_time_amount = plan_obj.one_time_amount if plan_obj is not None else None
+        new_plan_type = plan_obj.plan_type if plan_obj is not None else None
+
+        # (R3b) Regressão de status para draft (só gestor chega aqui) fica
+        # auditada — rastro do replanejamento pós-envio.
+        if old_status != 'draft' and proposal.status == 'draft':
+            log_audit(
+                user, 'proposal_status_regressed', 'proposal',
+                resource_id=str(proposal.id),
+                details='Proposta voltou para rascunho após deixar o draft (gestor).',
+                old_value={'status': old_status},
+                new_value={'status': 'draft'},
+                request=request,
+            )
+
+        # (R4) TODA mudança de tabela/margem (qualquer status) fica auditada.
+        if (
+            proposal.table_value != old_table_value
+            or proposal.discount_margin_pct != old_margin_pct
+        ):
+            log_audit(
+                user, 'proposal_margin_changed', 'proposal',
+                resource_id=str(proposal.id),
+                old_value={
+                    'table_value': self._audit_str(old_table_value),
+                    'discount_margin_pct': self._audit_str(old_margin_pct),
+                },
+                new_value={
+                    'table_value': self._audit_str(proposal.table_value),
+                    'discount_margin_pct': self._audit_str(proposal.discount_margin_pct),
+                },
+                request=request,
+            )
+
+        # (R8) Mudança efetiva de valor corrente fora do draft — auditada em
+        # QUALQUER proposta (legada inclusa): primeiro rastro de renegociação
+        # por PATCH (o bloqueio por role acontece no validate, só com tabela).
+        value_changed = (
+            proposal.total_value != old_total_value
+            or new_one_time_amount != old_one_time_amount
+            or new_plan_type != old_plan_type
+        )
+        if old_status != 'draft' and value_changed:
+            log_audit(
+                user, 'proposal_value_changed', 'proposal',
+                resource_id=str(proposal.id),
+                old_value={
+                    'total_value': self._audit_str(old_total_value),
+                    'one_time_amount': self._audit_str(old_one_time_amount),
+                    'plan_type': old_plan_type,
+                },
+                new_value={
+                    'total_value': self._audit_str(proposal.total_value),
+                    'one_time_amount': self._audit_str(new_one_time_amount),
+                    'plan_type': new_plan_type,
+                },
+                request=request,
             )
         return proposal
 
