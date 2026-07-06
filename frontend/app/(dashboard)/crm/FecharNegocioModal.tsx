@@ -376,29 +376,52 @@ export default function FecharNegocioModal({
                         Forma final de pagamento
                       </p>
 
-                      {/* Sem opção Só Mensal no fechamento (§2.3-b) */}
+                      {/* Sem opção Só Mensal no fechamento (§2.3-b). Remover a
+                          recorrência planejada (Setup+Mensal → Único) é
+                          divergência R7/D2 — 403 no backend p/ operator, então
+                          a opção fica travada aqui também. */}
                       <div className="grid grid-cols-2 gap-2">
                         {([
                           { key: 'one_time', label: 'Único' },
                           { key: 'setup_plus_recurring', label: 'Setup + Mensal' },
                         ] as const).map(opt => {
                           const active = planType === opt.key;
+                          const locked = opt.key === 'one_time' && recurringLocked;
                           return (
                             <button
                               key={opt.key}
                               type="button"
+                              disabled={locked}
                               onClick={() => setPlanType(opt.key)}
                               className={`px-3 py-2 rounded-lg border text-sm font-medium transition-colors ${
                                 active
                                   ? 'bg-accent-gold text-white border-accent-gold'
-                                  : 'bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700/50'
+                                  : locked
+                                    ? 'bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed'
+                                    : 'bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700/50'
                               }`}
                             >
+                              {locked && <Lock className="w-3 h-3 inline-block mr-1 -mt-0.5" />}
                               {opt.label}
                             </button>
                           );
                         })}
                       </div>
+                      {recurringLocked && (
+                        <p className="text-[11px] text-gray-400 dark:text-gray-500">
+                          Remover a mensalidade planejada requer um gestor.
+                        </p>
+                      )}
+                      {plannedHasRecurring && isGestor && planType === 'one_time' && (
+                        <p className="text-xs text-amber-600 dark:text-amber-400 flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                          <span>
+                            Fechar como Único remove a mensalidade planejada
+                            (<Sensitive>{formatBRL(paymentPlan.recurring_amount || 0)}</Sensitive>/mês)
+                            — a alteração fica registrada no audit.
+                          </span>
+                        </p>
+                      )}
 
                       {/* Modo de cobrança (D5) — reusa os modos do planejado */}
                       <div>

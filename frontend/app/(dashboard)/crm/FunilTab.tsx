@@ -652,8 +652,11 @@ export default function FunilTab() {
   const handleFecharNegocio = async (prospect: Prospect) => {
     setLoadingClose(true);
     try {
+      // Filtro SERVER-SIDE por lead (?prospect=): sem ele, a paginação
+      // default limitava a busca às 20 propostas mais recentes e leads mais
+      // antigos recebiam o falso "Nenhuma proposta aprovável".
       const data = await api.get<{ results?: ClosableProposal[] } | ClosableProposal[]>(
-        '/sales/proposals/', { page_size: '200' },
+        '/sales/proposals/', { prospect: String(prospect.id), page_size: '100' },
       );
       const list = Array.isArray(data) ? data : (data.results ?? []);
       const approvable = list
