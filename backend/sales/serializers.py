@@ -558,6 +558,13 @@ class ProposalSerializer(serializers.ModelSerializer):
             # Sistema: só a action approve grava o fechamento; derivados vêm
             # das properties do model.
             "closed_value_at", "floor_value", "discount_pct",
+            # Sistema (review ciclo 2): sent_at é a ÂNCORA do congelamento
+            # R4/R8 (sobrevive à regressão sent→draft do R3b) — gravável,
+            # permitia PATCH {'sent_at': null} por operator e destravava
+            # tabela/margem (colapso do piso D4). Só a action send grava.
+            # viewed_at/view_count/public_token idem: gravados pelo sistema
+            # (tracking público, upload/rotação de token), nunca pelo client.
+            "sent_at", "viewed_at", "view_count", "public_token",
         ]
 
     def validate_table_value(self, value):

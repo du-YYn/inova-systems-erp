@@ -877,6 +877,96 @@ class TestRegressaoParaDraftR3b:
         p.refresh_from_db()
         assert p.discount_margin_pct == Decimal('25')
 
+    # ── sent_at read-only (bypass provado no review ciclo 2) ─────────────────
+
+    def test_operator_nao_anula_sent_at_para_destravar_freeze(
+        self, manager_client, operator_client, prospect, admin_user,
+    ):
+        """Review ciclo 2: sent_at gravável permitia PATCH {'sent_at': null}
+        numa proposta regredida a draft (R3b) — desancorava o freeze R4/R8 e
+        o operator reescrevia tabela/margem (piso do approve colapsava).
+        sent_at agora é read-only: o PATCH é ignorado e o freeze sobrevive."""
+        p = self._sent(prospect, admin_user)
+        r = manager_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'status': 'draft'}, format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+
+        # (1) anular a âncora do freeze → campo read-only, silenciosamente
+        # ignorado (contrato DRF), sent_at intacto no banco.
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'sent_at': None}, format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.sent_at is not None, (
+            'sent_at anulado via PATCH — âncora do congelamento R4/R8 perdida'
+        )
+
+        # (2) margem e tabela seguem congeladas para operator
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'discount_margin_pct': '90'},
+            format='json',
+        )
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'table_value': '1000.00'},
+            format='json',
+        )
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        p.refresh_from_db()
+        assert p.discount_margin_pct == Decimal('10')
+        assert p.table_value == Decimal('10000')
+
+    def test_sent_at_ignorado_mesmo_com_payload_composto(
+        self, manager_client, operator_client, prospect, admin_user,
+    ):
+        """Variante do exploit: anular sent_at NO MESMO PATCH que edita a
+        margem não pode destravar o freeze (a validação lê a instância, não
+        o payload — mas o campo read-only nem chega em attrs)."""
+        p = self._sent(prospect, admin_user)
+        r = manager_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'status': 'draft'}, format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/',
+            {'sent_at': None, 'discount_margin_pct': '90'}, format='json',
+        )
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        p.refresh_from_db()
+        assert p.sent_at is not None
+        assert p.discount_margin_pct == Decimal('10')
+
+    def test_campos_de_sistema_read_only_no_patch(
+        self, operator_client, prospect, admin_user,
+    ):
+        """viewed_at / view_count / public_token são gravados pelo sistema
+        (send action, upload/rotação de token, tracking público) — PATCH
+        via serializer é ignorado (pré-existentes graváveis no main;
+        endurecidos aqui porque viraram vizinhos do sent_at load-bearing)."""
+        p = self._sent(prospect, admin_user)
+        token = uuid.uuid4()
+        viewed = timezone.now()
+        Proposal.objects.filter(pk=p.pk).update(
+            public_token=token, view_count=3, viewed_at=viewed,
+        )
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/',
+            {
+                'view_count': 999,
+                'public_token': str(uuid.uuid4()),
+                'viewed_at': None,
+            },
+            format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.view_count == 3
+        assert p.public_token == token
+        assert p.viewed_at is not None
+
 
 # ═══ B2 · Approve estendido — fechamento (Realizado) ═════════════════════════
 
