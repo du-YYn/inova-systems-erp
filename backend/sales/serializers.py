@@ -470,8 +470,11 @@ class ProposalSerializer(serializers.ModelSerializer):
     floor_value = serializers.DecimalField(
         max_digits=12, decimal_places=2, read_only=True,
     )
+    # max_digits=12 (como floor_value): com 6, um table_value digitado errado
+    # (500 em vez de 50.000) fechado a 57.000 gera -11300.00% e o DRF estoura
+    # decimal.InvalidOperation → 500 no approve e em todo GET (review ciclo 3).
     discount_pct = serializers.DecimalField(
-        max_digits=6, decimal_places=2, read_only=True,
+        max_digits=12, decimal_places=2, read_only=True,
     )
 
     # Mapa forma de pagamento (ProposalPaymentPlan.plan_type) → billing_type.

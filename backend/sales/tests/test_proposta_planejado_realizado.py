@@ -1718,3 +1718,30 @@ class TestProposalListFilters:
         r = admin_client.get(PROPOSALS_URL, {'page_size': 2})
         assert r.status_code == status.HTTP_200_OK, r.data
         assert len(r.data['results']) == 2
+
+
+# ─── Regressão (review ciclo 3): discount_pct extremo não pode dar 500 ───────
+
+@pytest.mark.django_db
+class TestDiscountPctExtremoSerialization:
+    """table_value digitado errado (500 em vez de 50.000) + fechamento em
+    57.000 gera desconto de -11300%. Com max_digits=6 no serializer o DRF
+    estourava decimal.InvalidOperation → 500 no approve e em todo GET de
+    propostas. O campo passa a max_digits=12 (como floor_value)."""
+
+    def test_approve_e_get_sobrevivem_a_desconto_extremo(
+        self, admin_client, prospect, operator_user,
+    ):
+        proposal = make_proposal(
+            prospect, operator_user, plan_type='one_time',
+            table_value=_dec('500'), total_value=_dec('57000'),
+        )
+        # Fechamento implícito (R6) acima do piso — deve responder 200,
+        # nunca 500, mesmo com desconto absurdamente negativo.
+        r = admin_client.post(_approve_url(proposal), {}, format='json')
+        assert r.status_code == status.HTTP_200_OK, getattr(r, 'data', r)
+        assert _dec(r.data['discount_pct']) == _dec('-11300.00')
+
+        # E a listagem (mesmo serializer) também não pode quebrar.
+        r = admin_client.get(PROPOSALS_URL)
+        assert r.status_code == status.HTTP_200_OK
