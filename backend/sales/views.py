@@ -1116,12 +1116,24 @@ class ProposalViewSet(viewsets.ModelViewSet):
     queryset = Proposal.objects.select_related('customer', 'prospect', 'assigned_to', 'created_by')
     serializer_class = ProposalSerializer
     permission_classes = [CommercialSectorAccess]
+    # (review ciclo 1) O default global (PAGE_SIZE=20, sem page_size_query_
+    # param) ignorava ?page_size= — o Fechar Negócio só enxergava as 20
+    # propostas mais recentes.
+    pagination_class = DynamicPageSizePagination
 
     def get_queryset(self):
         queryset = super().get_queryset()
         prop_status = self.request.query_params.get('status', None)
         if prop_status:
             queryset = queryset.filter(status=prop_status)
+        # Filtro server-side por lead (review ciclo 1): o FunilTab localiza a
+        # proposta aprovável do prospect sem varrer a lista paginada inteira.
+        prospect_id = self.request.query_params.get('prospect', None)
+        if prospect_id:
+            try:
+                queryset = queryset.filter(prospect_id=int(prospect_id))
+            except (TypeError, ValueError):
+                queryset = queryset.none()
         return queryset
 
     def update(self, request, *args, **kwargs):
@@ -1405,7 +1417,18 @@ class ProposalViewSet(viewsets.ModelViewSet):
                 ):
                     planned_amount = Decimal(plan.recurring_amount or 0)
                     planned_months = plan.recurring_duration_months or 0
-                    divergent = False
+                    # (review ciclo 1) REMOÇÃO da recorrência é divergência
+                    # tanto quanto rebaixá-la: plan_type saindo de *_recurring
+                    # mata a mensalidade planejada inteira (ex.: 5000×12 =
+                    # 60k) — F4/contrato deixariam de gerar a recorrência.
+                    payload_plan_type = validated_plan.get('plan_type')
+                    removes_recurrence = (
+                        payload_plan_type is not None
+                        and payload_plan_type not in (
+                            'recurring_only', 'setup_plus_recurring',
+                        )
+                    )
+                    divergent = removes_recurrence
                     payload_amount = validated_plan.get('recurring_amount')
                     if (
                         payload_amount is not None
@@ -1422,10 +1445,15 @@ class ProposalViewSet(viewsets.ModelViewSet):
                         divergent = True
                     if divergent:
                         old_rec = {
+                            'plan_type': plan.plan_type,
                             'recurring_amount': str(planned_amount),
                             'recurring_duration_months': planned_months,
                         }
                         new_rec = {
+                            'plan_type': (
+                                payload_plan_type if payload_plan_type
+                                else plan.plan_type
+                            ),
                             'recurring_amount': str(
                                 payload_amount if payload_amount is not None
                                 else planned_amount
@@ -1442,15 +1470,17 @@ class ProposalViewSet(viewsets.ModelViewSet):
                                 'proposal_recurring_change_denied', 'proposal',
                                 resource_id=str(proposal.id),
                                 details=(
-                                    'Fechamento tentou alterar a mensalidade '
-                                    'planejada (D2) sem perfil de gestor.'
+                                    'Fechamento tentou alterar ou remover a '
+                                    'mensalidade planejada (D2) sem perfil '
+                                    'de gestor.'
                                 ),
                                 old_value=old_rec, new_value=new_rec,
                                 request=request,
                             )
                             raise PermissionDenied(
                                 'Mensalidade planejada não pode ser alterada '
-                                'no fechamento por operador — requer gestor.'
+                                'ou removida no fechamento por operador — '
+                                'requer gestor.'
                             )
                         closing['recurring_changed'] = True
                         closing['recurring_old'] = old_rec

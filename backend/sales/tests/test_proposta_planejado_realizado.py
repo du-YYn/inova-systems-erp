@@ -721,6 +721,162 @@ class TestValueFreezeR8:
             action='proposal_value_changed', resource_id=str(p.id),
         ).exists()
 
+    # ── PATCH parcial do plano (vetor do review ciclo 1) ─────────────────────
+
+    def _setup_mensal_com_tabela(self, prospect, user):
+        return make_proposal(
+            prospect, user, plan_type='setup_plus_recurring', status='sent',
+            table_value=Decimal('10000'), discount_margin_pct=Decimal('10'),
+            total_value=Decimal('10000'),
+            recurring_amount=Decimal('5000'), recurring_duration_months=12,
+        )
+
+    def test_operator_patch_recurring_parcial_em_sent_400_nada_muda(
+        self, operator_client, prospect, admin_user,
+    ):
+        """Review ciclo 1: {'payment_plan': {'recurring_amount': X}} passava
+        pelo freeze (chaves one_time_amount/plan_type ausentes) e ainda
+        ZERAVA total_value via _enforce_commercial_total parcial. Agora a
+        mensalidade planejada em proposta com tabela é congelada (D2) e o
+        total permanece intacto."""
+        p = self._setup_mensal_com_tabela(prospect, admin_user)
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/',
+            {'payment_plan': {'recurring_amount': '500.00'}}, format='json',
+        )
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        p.refresh_from_db()
+        assert p.total_value == Decimal('10000')
+        assert p.payment_plan.one_time_amount == Decimal('10000')
+        assert p.payment_plan.recurring_amount == Decimal('5000')
+
+    def test_manager_patch_recurring_parcial_nao_zera_total(
+        self, manager_client, prospect, admin_user,
+    ):
+        """_enforce_commercial_total com dict parcial deve herdar
+        plan_type/one_time_amount do plano atual — total_value NÃO colapsa
+        para 0 (base de comissão e discount_pct preservados)."""
+        p = self._setup_mensal_com_tabela(prospect, admin_user)
+        r = manager_client.patch(
+            f'{PROPOSALS_URL}{p.id}/',
+            {'payment_plan': {'recurring_amount': '4000.00'}}, format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.total_value == Decimal('10000')
+        assert p.payment_plan.one_time_amount == Decimal('10000')
+        assert p.payment_plan.plan_type == 'setup_plus_recurring'
+        assert p.payment_plan.recurring_amount == Decimal('4000')
+
+
+# ─── R3b · Regressão de status para draft (bypass do piso — review ciclo 1) ──
+
+@pytest.mark.django_db
+class TestRegressaoParaDraftR3b:
+    def _sent(self, prospect, user):
+        """Tabela 10000, margem 10% → piso 9000. sent_at setado como a action
+        send faz (é a âncora do congelamento pós-envio)."""
+        p = make_proposal(
+            prospect, user, plan_type='one_time', status='sent',
+            table_value=Decimal('10000'), discount_margin_pct=Decimal('10'),
+            total_value=Decimal('10000'),
+        )
+        p.sent_at = timezone.now()
+        p.save(update_fields=['sent_at'])
+        return p
+
+    def test_operator_regressao_sent_para_draft_400(
+        self, operator_client, prospect, admin_user,
+    ):
+        p = self._sent(prospect, admin_user)
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'status': 'draft'}, format='json',
+        )
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        p.refresh_from_db()
+        assert p.status == 'sent'
+
+    def test_manager_regressao_sent_para_draft_200_com_audit(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._sent(prospect, admin_user)
+        r = manager_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'status': 'draft'}, format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.status == 'draft'
+        entry = AuditLog.objects.filter(
+            action='proposal_status_regressed', resource_id=str(p.id),
+        ).first()
+        assert entry is not None
+        assert entry.old_value['status'] == 'sent'
+        assert entry.new_value['status'] == 'draft'
+
+    def test_exploit_regressao_nao_destrava_margem_nem_piso(
+        self, manager_client, operator_client, operator2_client,
+        prospect, admin_user,
+    ):
+        """Cadeia provada no review: sent→draft → operator infla margem
+        (piso 9000→1000) → operator2 aprova a 2000. Agora: a proposta JÁ
+        ENVIADA (sent_at) segue congelada mesmo em draft e o approve abaixo
+        do piso original continua 403 para operator."""
+        p = self._sent(prospect, admin_user)
+        r = manager_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'status': 'draft'}, format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+
+        # (1) margem congelada para operator mesmo de volta ao draft
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'discount_margin_pct': '90'},
+            format='json',
+        )
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        p.refresh_from_db()
+        assert p.discount_margin_pct == Decimal('10')
+
+        # (2) piso original (9000) segue valendo no approve
+        r = operator2_client.post(
+            _approve_url(p), {'closed_value': '2000.00'}, format='json',
+        )
+        assert r.status_code == status.HTTP_403_FORBIDDEN, r.data
+        p.refresh_from_db()
+        assert p.status == 'draft'
+        assert p.total_value == Decimal('10000')
+
+    def test_valores_congelados_em_draft_ja_enviada(
+        self, operator_client, prospect, admin_user,
+    ):
+        """R8 keyed em sent_at: draft que JÁ foi enviada ≠ draft nunca
+        enviada — total_value segue congelado para operator."""
+        p = self._sent(prospect, admin_user)
+        Proposal.objects.filter(pk=p.pk).update(status='draft')
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'total_value': '2000.00'},
+            format='json',
+        )
+        assert r.status_code == status.HTTP_400_BAD_REQUEST, r.data
+        p.refresh_from_db()
+        assert p.total_value == Decimal('10000')
+
+    def test_draft_nunca_enviada_segue_livre(
+        self, operator_client, prospect, admin_user,
+    ):
+        """Retrocompat: draft sem sent_at continua editável por operator."""
+        p = make_proposal(
+            prospect, admin_user, plan_type='one_time', status='draft',
+            table_value=Decimal('10000'), discount_margin_pct=Decimal('10'),
+            total_value=Decimal('10000'),
+        )
+        r = operator_client.patch(
+            f'{PROPOSALS_URL}{p.id}/', {'discount_margin_pct': '25'},
+            format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.discount_margin_pct == Decimal('25')
+
 
 # ═══ B2 · Approve estendido — fechamento (Realizado) ═════════════════════════
 
@@ -1012,6 +1168,63 @@ class TestRecorrenciaFechamentoR7:
         p.refresh_from_db()
         assert p.payment_plan.plan_type == 'setup_plus_recurring'
         assert p.payment_plan.recurring_amount == Decimal('2000.00')
+
+    def test_operator_remove_recorrencia_via_plan_type_403_plano_intacto(
+        self, operator_client, prospect, admin_user,
+    ):
+        """Bypass do review (ciclo 1): plan_type='one_time' com a mensalidade
+        planejada reenviada INTACTA (exatamente o que o FecharNegocioModal
+        manda) matava a recorrência (5000×12 = 60k) sem gestor e sem audit
+        dedicado. Remoção da recorrência é divergência R7/D2."""
+        p = self._setup_mensal(prospect, admin_user)
+        payload = self._payload(
+            plan_type='one_time',
+            recurring_amount='5000.00', recurring_duration_months=12,
+        )
+        r = operator_client.post(_approve_url(p), payload, format='json')
+        assert r.status_code == status.HTTP_403_FORBIDDEN, r.data
+        p.refresh_from_db()
+        assert p.status == 'sent'
+        assert p.closed_value_at is None
+        assert p.payment_plan.plan_type == 'setup_plus_recurring'
+        assert p.payment_plan.recurring_amount == Decimal('5000')
+        entry = AuditLog.objects.filter(
+            action='proposal_recurring_change_denied', resource_id=str(p.id),
+        ).first()
+        assert entry is not None
+        assert entry.old_value['plan_type'] == 'setup_plus_recurring'
+        assert entry.new_value['plan_type'] == 'one_time'
+
+    def test_operator_remove_recorrencia_sem_campos_recorrentes_403(
+        self, operator_client, prospect, admin_user,
+    ):
+        """Variante sem reenviar recurring_* — só o plan_type já remove."""
+        p = self._setup_mensal(prospect, admin_user)
+        r = operator_client.post(
+            _approve_url(p), self._payload(plan_type='one_time'), format='json',
+        )
+        assert r.status_code == status.HTTP_403_FORBIDDEN, r.data
+        p.refresh_from_db()
+        assert p.payment_plan.plan_type == 'setup_plus_recurring'
+
+    def test_manager_remove_recorrencia_via_plan_type_200_com_audit(
+        self, manager_client, prospect, admin_user,
+    ):
+        p = self._setup_mensal(prospect, admin_user)
+        r = manager_client.post(
+            _approve_url(p), self._payload(plan_type='one_time'), format='json',
+        )
+        assert r.status_code == status.HTTP_200_OK, r.data
+        p.refresh_from_db()
+        assert p.status == 'approved'
+        assert p.payment_plan.plan_type == 'one_time'
+        entry = AuditLog.objects.filter(
+            action='proposal_recurring_changed_at_close', resource_id=str(p.id),
+        ).first()
+        assert entry is not None
+        assert entry.old_value['plan_type'] == 'setup_plus_recurring'
+        assert entry.new_value['plan_type'] == 'one_time'
+        assert _dec(entry.old_value['recurring_amount']) == Decimal('5000')
 
 
 # ─── D4 · Guard do piso por role (com payload) ───────────────────────────────
@@ -1370,3 +1583,48 @@ class TestAvgDiscountStats:
         r = admin_client.get(self.DASHBOARD_URL)
         assert r.status_code == status.HTTP_200_OK, r.data
         assert r.data['avg_discount_pct'] is None
+
+
+# ─── Listagem · filtro ?prospect= + page_size (review ciclo 1) ───────────────
+
+@pytest.mark.django_db
+class TestProposalListFilters:
+    """O handleFecharNegocio (FunilTab) precisa achar a proposta aprovável do
+    lead SEM depender da janela de paginação: filtro server-side ?prospect= e
+    ?page_size= honrado (DynamicPageSizePagination)."""
+
+    def _other_prospect(self, admin_user, customer):
+        return Prospect.objects.create(
+            customer=customer,
+            company_name='Outro Lead LTDA',
+            contact_name='Outro Contato',
+            contact_email='outro@ppr.com',
+            source='website',
+            status='proposal',
+            created_by=admin_user,
+        )
+
+    def test_filter_by_prospect(self, admin_client, prospect, admin_user, customer):
+        other = self._other_prospect(admin_user, customer)
+        mine = make_proposal(prospect, admin_user)
+        make_proposal(other, admin_user)
+        r = admin_client.get(PROPOSALS_URL, {'prospect': prospect.id})
+        assert r.status_code == status.HTTP_200_OK, r.data
+        results = r.data['results'] if isinstance(r.data, dict) else r.data
+        assert {item['id'] for item in results} == {mine.id}
+
+    def test_filter_by_prospect_invalido_200_vazio(
+        self, admin_client, prospect, admin_user,
+    ):
+        make_proposal(prospect, admin_user)
+        r = admin_client.get(PROPOSALS_URL, {'prospect': 'abc'})
+        assert r.status_code == status.HTTP_200_OK, r.data
+        results = r.data['results'] if isinstance(r.data, dict) else r.data
+        assert results == []
+
+    def test_page_size_honrado(self, admin_client, prospect, admin_user):
+        for _ in range(3):
+            make_proposal(prospect, admin_user)
+        r = admin_client.get(PROPOSALS_URL, {'page_size': 2})
+        assert r.status_code == status.HTTP_200_OK, r.data
+        assert len(r.data['results']) == 2

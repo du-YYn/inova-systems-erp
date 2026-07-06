@@ -621,9 +621,27 @@ class ProposalSerializer(serializers.ModelSerializer):
                               'correspondente (/approve/), que valida piso, '
                               'self-approval e gera os efeitos.'
                 })
+            # (R3b — review ciclo 1) Regressão para draft reabriria a edição
+            # livre de tabela/margem/valores (colapso do piso D4): fora do
+            # draft -> draft só por gestor (com audit no update()).
+            if new_status == 'draft' and instance.status != 'draft':
+                req = self.context.get('request')
+                if getattr(getattr(req, 'user', None), 'role', None) not in (
+                    'manager', 'admin',
+                ):
+                    raise serializers.ValidationError({
+                        'status': 'Proposta enviada não volta para rascunho '
+                                  'por operador — requer gestor.'
+                    })
 
-        # (R4 + R8) Congelamento de valores planejados fora do draft.
-        if instance is not None and instance.status != 'draft':
+        # (R4 + R8) Congelamento de valores planejados após deixar o draft.
+        # Keyed TAMBÉM em sent_at (review ciclo 1): regressão de status para
+        # draft (R3b, só gestor) NÃO destrava margem/valores para operator —
+        # o piso do planejado sobrevive ao replanejamento.
+        left_draft = instance is not None and (
+            instance.status != 'draft' or instance.sent_at is not None
+        )
+        if left_draft:
             request = self.context.get('request')
             role = getattr(getattr(request, 'user', None), 'role', None)
             is_gestor = role in ('manager', 'admin')
@@ -667,6 +685,28 @@ class ProposalSerializer(serializers.ModelSerializer):
                                 'payment_plan': 'Após o envio, a forma de pagamento '
                                                 'só muda pelo fechamento ou por um gestor.'
                             })
+                        # (R8b — review ciclo 1) Mensalidade planejada (D2):
+                        # em plano recorrente com tabela, PATCH parcial de
+                        # recurring_* fora do draft não é canal de desconto.
+                        if plan.plan_type in (
+                            'recurring_only', 'setup_plus_recurring',
+                        ):
+                            for rec_field in (
+                                'recurring_amount',
+                                'recurring_duration_months',
+                            ):
+                                if (
+                                    rec_field in plan_attrs
+                                    and plan_attrs[rec_field]
+                                    != getattr(plan, rec_field)
+                                ):
+                                    raise serializers.ValidationError({
+                                        'payment_plan': (
+                                            'Após o envio, a mensalidade '
+                                            'planejada só pode ser alterada '
+                                            'por um gestor.'
+                                        )
+                                    })
         return attrs
 
     @staticmethod
@@ -746,7 +786,19 @@ class ProposalSerializer(serializers.ModelSerializer):
         old_one_time_amount = old_plan.one_time_amount if old_plan is not None else None
         old_plan_type = old_plan.plan_type if old_plan is not None else None
 
-        self._enforce_commercial_total(validated_data, payment_plan_data)
+        # PATCH parcial do plano (review ciclo 1): completa plan_type e
+        # one_time_amount com o plano ATUAL antes do recálculo — sem isso,
+        # _enforce_commercial_total assumia plan_type='one_time' +
+        # one_time_amount=0 e ZERAVA total_value (ex.: PATCH só de
+        # recurring_amount corrompia base de comissão e discount_pct).
+        effective_plan_data = payment_plan_data
+        if payment_plan_data and old_plan is not None:
+            effective_plan_data = dict(payment_plan_data)
+            effective_plan_data.setdefault('plan_type', old_plan.plan_type)
+            effective_plan_data.setdefault(
+                'one_time_amount', old_plan.one_time_amount,
+            )
+        self._enforce_commercial_total(validated_data, effective_plan_data)
         proposal = super().update(instance, validated_data)
         if service_ids is not None:
             _sync_proposal_services(proposal, service_ids)
@@ -758,6 +810,18 @@ class ProposalSerializer(serializers.ModelSerializer):
             plan_obj = old_plan
         new_one_time_amount = plan_obj.one_time_amount if plan_obj is not None else None
         new_plan_type = plan_obj.plan_type if plan_obj is not None else None
+
+        # (R3b) Regressão de status para draft (só gestor chega aqui) fica
+        # auditada — rastro do replanejamento pós-envio.
+        if old_status != 'draft' and proposal.status == 'draft':
+            log_audit(
+                user, 'proposal_status_regressed', 'proposal',
+                resource_id=str(proposal.id),
+                details='Proposta voltou para rascunho após deixar o draft (gestor).',
+                old_value={'status': old_status},
+                new_value={'status': 'draft'},
+                request=request,
+            )
 
         # (R4) TODA mudança de tabela/margem (qualquer status) fica auditada.
         if (
