@@ -19,6 +19,7 @@ import logging
 import math
 import re
 from dataclasses import dataclass, field
+from email.utils import getaddresses
 from urllib.parse import urlsplit
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -104,13 +105,17 @@ def normalize_phone(value) -> str:
     """Dígitos nacionais (DDD + número, 10 ou 11 dígitos) ou ''.
 
     Tira tudo que não é dígito, zeros à frente (tronco/internacional) e o 55
-    do país quando sobra número para DDD + telefone.
+    do país quando sobra número para DDD + telefone. Celular antigo sem o nono
+    dígito (10 dígitos, 1º dígito depois do DDD 6–9) ganha o 9: as duas
+    grafias do mesmo celular viram a mesma chave. Fixo (2–5) não muda.
     """
     if value is None or isinstance(value, bool):
         return ''
     digits = re.sub(r'\D', '', str(value)).lstrip('0')
     if len(digits) >= 12 and digits.startswith('55'):
         digits = digits[2:].lstrip('0')
+    if len(digits) == 10 and digits[2] in '6789':
+        digits = f'{digits[:2]}9{digits[2:]}'
     return digits if 10 <= len(digits) <= 11 else ''
 
 
@@ -630,13 +635,36 @@ def first_hit(keys, hits):
     return None
 
 
-def email_blocked_by_opt_out(emails) -> bool:
+def parse_recipients(value) -> list | None:
+    """Endereços de um campo "para" (aceita nome de exibição e lista separada
+    por ',' ou ';'). None se QUALQUER parte não puder ser interpretada."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    addresses = []
+    for _name, addr in getaddresses([value.replace(';', ',')]):
+        addr = addr.strip()
+        if not addr:
+            return None
+        try:
+            validate_email(addr)
+        except DjangoValidationError:
+            return None
+        addresses.append(addr)
+    return addresses or None
+
+
+def email_blocked_by_opt_out(recipients) -> bool:
     """Algum destinatário pediu para não ser contatado? Casa com a lista de
     supressão ou com prospect em opt-out (e-mail de topo, ou do enrichment
-    quando não descartado). Normalização igual à do índice de opt-out."""
+    quando não descartado). Aceita o texto do campo "para" (interpretado por
+    parse_recipients) ou uma lista de endereços. Campo que não dá para
+    interpretar ⇒ bloqueia (lado seguro)."""
+    emails = parse_recipients(recipients) if isinstance(recipients, str) else recipients
+    if emails is None:
+        return True
     normalized = {e.strip().lower() for e in emails if isinstance(e, str) and e.strip()}
     if not normalized:
-        return False
+        return True
     if suppression_hits({('email', e) for e in normalized}):
         return True
     enrichment_ok = Q(_e_status__isnull=True) | ~Q(_e_status__in=list(DISCARDED_EMAIL_STATUSES))

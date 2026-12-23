@@ -423,3 +423,100 @@ class TestSuppressionQueryUsesKind:
         ProspectOptOutSuppression.objects.create(kind='email', value_hash=_h('email', 'a@b.com'),
                                                  prospect_id=2, origin='opt_out')
         assert outbound.suppression_hits({('email', 'a@b.com')}) == {('email', 'a@b.com'): 2}
+
+
+# ─── Rodada 4 ────────────────────────────────────────────────────────────────
+
+class TestOldMobileNinthDigit:
+    @pytest.mark.parametrize('raw,expected', [
+        ('(16) 8168-0012', '16981680012'),     # celular antigo: ganha o 9
+        ('(16) 98168-0012', '16981680012'),
+        ('+55 16 6168-0012', '16961680012'),
+        ('5516 7168 0012', '16971680012'),
+        ('(16) 9168-0012', '16991680012'),
+        ('(16) 3626-4212', '1636264212'),      # fixo (2–5) não muda
+        ('(11) 2345-6789', '1123456789'),
+        ('(11) 5555-0000', '1155550000'),
+    ])
+    def test_normalize(self, raw, expected):
+        from sales import outbound
+        assert outbound.normalize_phone(raw) == expected
+
+    def test_e164(self):
+        from sales import outbound
+        assert outbound.phone_e164('(16) 8168-0012') == '+5516981680012'
+
+    def test_frozen_copy_in_0040_matches(self):
+        from sales import outbound
+        mig = importlib.import_module('sales.migrations.0040_prospect_opt_out_suppression')
+        for raw in ('(16) 8168-0012', '(16) 98168-0012', '(16) 3626-4212', '+55 16 6168-0012'):
+            assert mig._normalize_phone(raw) == outbound.normalize_phone(raw)
+
+
+@pytest.mark.django_db
+class TestOldMobileMatching:
+    def test_opt_out_index_matches_both_spellings(self, op_client, op_user):
+        _out(op_user, contact_phone='(16) 8168-0012', status='opt_out')
+        r = _ingest(op_client, [_item(contact_phone='(16) 98168-0012')])
+        assert r.data['skipped_opt_out'] == 1 and r.data['items'][0]['matched_by'] == 'phone'
+
+    def test_suppression_matches_both_spellings(self, op_client, admin_client, op_user):
+        p = _out(op_user, contact_phone='(16) 98168-0012', status='opt_out')
+        admin_client.delete(f'{PROSPECTS_URL}{p.id}/')
+        r = _ingest(op_client, [_item(contact_phone='16 8168-0012')])
+        assert r.data['skipped_opt_out'] == 1
+
+    def test_ingest_and_csv_use_ninth_digit(self, op_client, op_user):
+        r = _ingest(op_client, [_item(contact_phone='(16) 8168-0012', outbound_channel='phone')])
+        assert Prospect.objects.get(pk=r.data['items'][0]['prospect_id']).contact_phone == '+5516981680012'
+        _out(op_user, company_name='Legado', contact_phone='(17) 9777-8899')
+        _out(op_user, company_name='Fixo', contact_phone='(16) 3626-4212')
+        lines = [ln for ln in op_client.get(CSV_URL).content.decode('utf-8').split('\n') if ln][1:]
+        phones = {ln.split(',')[2]: ln.split(',')[1] for ln in lines}
+        assert phones['Empresa Teste Ltda'] == '+5516981680012'
+        assert phones['Legado'] == '+5517997778899'
+        assert phones['Fixo'] == '+551636264212'
+
+    def test_csv_dedupes_both_spellings(self, op_client, op_user):
+        _out(op_user, company_name='Primeira', contact_phone='(16) 8168-0012')
+        _out(op_user, company_name='Segunda', contact_phone='(16) 98168-0012')
+        assert _csv_names(op_client.get(CSV_URL)) == ['Primeira']
+
+    def test_n8n_new_leads_skip_suppressed_old_spelling(self, n8n_client, admin_client, op_user):
+        gone = _out(op_user, contact_phone='(16) 98168-0012', status='opt_out')
+        admin_client.delete(f'{PROSPECTS_URL}{gone.id}/')
+        Prospect.objects.create(company_name='Antigo', contact_name='X', contact_phone='1681680012',
+                                source='website', status='new', created_by=op_user)
+        assert n8n_client.get(N8N_NEW).data['leads'] == []
+
+
+@pytest.mark.django_db
+class TestSendEmailAddressParsing:
+    def _send(self, client, to):
+        return client.post(N8N_EMAIL, {'to': to, 'subject': 'Oi', 'body': '<p>x</p>'}, format='json')
+
+    @pytest.fixture
+    def opted(self, op_user):
+        return _out(op_user, contact_email='saiu@x.com.br', status='opt_out')
+
+    @pytest.mark.parametrize('to', [
+        'Fulano <SAIU@X.com.br>',
+        '"Silva, Fulano" <saiu@x.com.br>',
+        'ok@a.com.br, Fulano <saiu@x.com.br>',
+        'ok@a.com.br; Saiu <Saiu@x.com.br>',
+    ])
+    def test_display_names_and_lists_are_blocked(self, n8n_client, opted, mailoutbox, to):
+        r = self._send(n8n_client, to)
+        assert r.status_code == 409
+        assert len(mailoutbox) == 0
+
+    @pytest.mark.parametrize('to', ['<<<', 'Fulano <>', 'sem-arroba', 'a@b.com, ,,'])
+    def test_unparseable_is_blocked(self, n8n_client, db, mailoutbox, to):
+        r = self._send(n8n_client, to)
+        assert r.status_code == 409
+        assert len(mailoutbox) == 0
+
+    def test_display_name_normal_is_sent(self, n8n_client, opted, mailoutbox):
+        r = self._send(n8n_client, 'Cliente Bom <cliente@normal.com.br>; Outro <outro@normal.com.br>')
+        assert r.status_code == 200
+        assert len(mailoutbox) == 1

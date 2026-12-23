@@ -39,6 +39,8 @@ def _normalize_phone(value):
     digits = re.sub(r'\D', '', str(value)).lstrip('0')
     if len(digits) >= 12 and digits.startswith('55'):
         digits = digits[2:].lstrip('0')
+    if len(digits) == 10 and digits[2] in '6789':  # celular antigo: ganha o 9
+        digits = f'{digits[:2]}9{digits[2:]}'
     return digits if 10 <= len(digits) <= 11 else ''
 
 

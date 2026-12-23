@@ -407,17 +407,21 @@ class SendEmailView(N8NBaseView):
             )
 
         # LGPD: quem pediu opt-out (ou foi excluído/anonimizado com opt-out)
-        # não recebe e-mail da automação. Confere cada endereço do campo.
-        if outbound.email_blocked_by_opt_out(to_email.replace(';', ',').split(',')):
+        # não recebe e-mail da automação. Cada endereço do campo é extraído
+        # (nome de exibição, lista com ',' ou ';'); campo que não dá para
+        # interpretar também é recusado (lado seguro).
+        recipients = outbound.parse_recipients(to_email)
+        if recipients is None or outbound.email_blocked_by_opt_out(recipients):
             from core.audit import log_audit
             from core.logging_utils import mask_email
+            reason = 'destinatario_invalido' if recipients is None else 'opt_out_ou_supressao'
+            first = mask_email(recipients[0]) if recipients else '[ilegível]'
             log_audit(
                 request.user, action='email_blocked_opt_out', resource_type='prospect',
-                details=f'destino={mask_email(to_email.split(",")[0].strip())} (opt-out/supressão)',
-                request=request,
+                details=f'destino={first} motivo={reason}', request=request,
             )
             return Response(
-                {'error': 'Envio bloqueado: o destinatário pediu para não ser contatado.'},
+                {'error': 'Envio bloqueado: destinatário inválido ou que pediu para não ser contatado.'},
                 status=status.HTTP_409_CONFLICT,
             )
 
@@ -426,7 +430,7 @@ class SendEmailView(N8NBaseView):
                 subject=subject,
                 message='',  # texto plano vazio — usamos html_message
                 from_email=from_email,
-                recipient_list=[to_email],
+                recipient_list=recipients,
                 html_message=body,
                 fail_silently=False,
             )

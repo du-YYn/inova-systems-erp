@@ -32,6 +32,8 @@ Detalhe, edição e ações por id **não** filtram por funil. A **listagem não
 
 **Viewer:** em lead outbound, ou em qualquer lead com `enrichment_data` não vazio (para um PATCH de origem ou status não desmascarar), `contact_email`, `contact_phone` e, no `enrichment_data`, `contact.email`, `contact.mobile`, `contact.landline` e `google_maps.phone` saem mascarados, e o `enrichment_data` só traz as chaves do schema canônico (extras como `contact.email_original` não saem). Lead inbound do viewer fica como antes.
 
+**Telefone normalizado** (vale para índice de opt-out, lista de supressão, ingestão/E.164, CSV e n8n): só dígitos, sem zeros à frente e sem o 55 do país; o resultado vale com 10 ou 11 dígitos (DDD + número). Celular antigo sem o nono dígito (10 dígitos com o 1º dígito depois do DDD entre 6 e 9) ganha o 9: `(16) 8168-0012` e `(16) 98168-0012` são o mesmo número. Fixo (1º dígito 2 a 5) não muda.
+
 ## 2. `POST /prospects/outbound-ingest/`
 
 Permissão: admin, ou manager/operator do setor comercial. Viewer, partner e outros setores: 403. Sem login: 401. Limite: 120 chamadas por hora por usuário. Corpo com `Content-Length` acima de **4 MB**: 413, sem ler o corpo.
@@ -159,7 +161,7 @@ Opções completas para os filtros rápidos, sobre todo o funil outbound (mesma 
 
 ## 5. n8n
 
-As consultas automáticas do bot do WhatsApp inbound (`n8n/new-leads/` e `n8n/leads/follow-up/`) deixam de fora quem tem `opt_out_requested`, quem casa com a lista de supressão (o cursor de `new-leads` continua andando pela página inteira) e todo lead do funil outbound (pendente: decisão do dono sobre automação no outbound). `n8n/send-email/` recusa com **409** ("Envio bloqueado: o destinatário pediu para não ser contatado.") quando algum destinatário casa com a lista de supressão ou com prospect em opt-out (e-mail de topo, ou do enrichment quando não descartado), e audita `email_blocked_opt_out` com o e-mail mascarado; nada é enviado. Os demais envios seguem iguais. A busca `n8n/leads/search/` continua achando lead outbound; com o telefone em E.164 ela casa pelos últimos 8 dígitos. Nenhuma resposta do n8n traz `enrichment_data`. Opt-out gravado pelo n8n (`status=opt_out`) é auditado como `prospect_opt_out_set` com o usuário do bot.
+As consultas automáticas do bot do WhatsApp inbound (`n8n/new-leads/` e `n8n/leads/follow-up/`) deixam de fora quem tem `opt_out_requested`, quem casa com a lista de supressão (o cursor de `new-leads` continua andando pela página inteira) e todo lead do funil outbound (pendente: decisão do dono sobre automação no outbound). `n8n/send-email/` interpreta o campo `to` com nome de exibição e lista separada por `,` ou `;` (`Fulano <x@y.com>; z@w.com`) e envia para os endereços extraídos. Recusa com **409** ("Envio bloqueado: destinatário inválido ou que pediu para não ser contatado.") quando alguma parte não dá para interpretar ou quando algum destinatário casa com a lista de supressão ou com prospect em opt-out (e-mail de topo, ou do enrichment quando não descartado), e audita `email_blocked_opt_out` com o e-mail mascarado; nada é enviado. Os demais envios seguem iguais. A busca `n8n/leads/search/` continua achando lead outbound; com o telefone em E.164 ela casa pelos últimos 8 dígitos. Nenhuma resposta do n8n traz `enrichment_data`. Opt-out gravado pelo n8n (`status=opt_out`) é auditado como `prospect_opt_out_set` com o usuário do bot.
 
 ## 6. Decisões
 
