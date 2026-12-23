@@ -1,0 +1,334 @@
+[
+  {
+    "company_name": "Rodomacro Transportes Rodoviários Ltda",
+    "contact_name": "Hamilton Jacomino",
+    "contact_email": "contato@rodomacro.com.br",
+    "contact_phone": "(16) 98168-0012",
+    "cnpj": "05.549.093/0001-80",
+    "segment": "Transporte e logística",
+    "city": "Ribeirão Preto",
+    "state": "SP",
+    "website": "https://rodomacro.com.br",
+    "source": "receita_federal",
+    "outbound_channel": "phone",
+    "enriched_at": "2026-12-23T21:41:14.056148+00:00",
+    "enrichment_data": {
+      "company": {
+        "segment": "Transporte e logística",
+        "city": "Ribeirão Preto",
+        "state": "SP",
+        "opening_date": "2003-04-10",
+        "years_open": 23,
+        "opening_display": "23 anos (04/2003)",
+        "company_size_rfb": "Demais",
+        "registration_status": "Ativa",
+        "establishment_type": "Matriz",
+        "legal_nature": "LTDA",
+        "share_capital": 500000.0,
+        "tax_regime": "Não optante do Simples",
+        "full_address": "Avenida Porto Velho, 714, Vila Hípica, Ribeirão Preto, SP, 14078-430",
+        "cnpj": "05.549.093/0001-80",
+        "cnae_main": "4930202",
+        "cnae_description": "Transporte rodoviário de carga, intermunicipal, interestadual e internacional"
+      },
+      "contact": {
+        "partners": [
+          "Elmar Janio Martendal",
+          "Cleusa Aparecida Smozinski Martendal"
+        ],
+        "landline": "(16) 3626-4212",
+        "mobile": "(16) 98168-0012",
+        "has_whatsapp": true,
+        "email": "contato@rodomacro.com.br",
+        "email_original": "contato@rodomacro.com.br",
+        "email_verification": "Domínio próprio, da empresa",
+        "email_status": "domain_company",
+        "website": "rodomacro.com.br"
+      },
+      "google_maps": {
+        "profile_url": "https://maps.google.com/?q=Rodomacro+Transportes+Ribeirao+Preto",
+        "profile_name": "Rodomacro Transportes",
+        "rating": 4.7,
+        "reviews_count": 77,
+        "has_website": true,
+        "phone": "(16) 3626-4212",
+        "category": "Serviço de transporte",
+        "opening_hours": "24 horas, todos os dias"
+      },
+      "linkedin": {
+        "company_url": "https://www.linkedin.com/company/rodomacro-transportes-rodoviarios",
+        "company_name": "Rodomacro Transportes Rodoviários",
+        "employee_range": "51 a 200",
+        "decision_makers": [
+          {
+            "name": "Hamilton Jacomino",
+            "role": "Diretor executivo",
+            "url": "https://linkedin.com/in/hamilton-jacomino"
+          },
+          {
+            "name": "Juliane Martendal Stocco",
+            "role": "Diretora financeira",
+            "url": "https://linkedin.com/in/juliane-martendal"
+          }
+        ],
+        "partners_profile": "",
+        "posts_summary": "Última em 22/12/2026 — 9 desde setembro",
+        "last_post_date": "2026-12-22"
+      },
+      "instagram": {
+        "handle": "@rodomacro",
+        "profile_url": "https://instagram.com/rodomacro",
+        "bio": "Transporte e logística, com endereço e telefone fixo",
+        "bio_links": [
+          {
+            "label": "Linktree",
+            "url": "https://linklist.bio/rodomacro",
+            "display": "linklist.bio/rodomacro"
+          },
+          {
+            "label": "WhatsApp",
+            "url": "https://linklist.bio/rflkzpafn2",
+            "display": "(16) 98168-0012"
+          },
+          {
+            "label": "Site",
+            "url": "https://rodomacro.com.br",
+            "display": "rodomacro.com.br"
+          }
+        ],
+        "last_post_date": "2026-12-21",
+        "last_post_summary": "Série com a equipe: RH",
+        "owner_handle": "@cleusa_smozinski",
+        "owner_url": "https://instagram.com/cleusa_smozinski"
+      }
+    }
+  },
+  {
+    "company_name": "AgroSertão Insumos Agrícolas Ltda",
+    "contact_name": "Carlos Eduardo Pereira",
+    "contact_email": "",
+    "contact_phone": "(16) 99123-4567",
+    "cnpj": "11.222.333/0001-81",
+    "segment": "Revenda de insumos agrícolas",
+    "city": "Sertãozinho",
+    "state": "SP",
+    "website": "",
+    "source": "receita_federal",
+    "outbound_channel": "phone",
+    "enriched_at": "2026-12-23T21:41:14.056192+00:00",
+    "enrichment_data": {
+      "company": {
+        "segment": "Revenda de insumos agrícolas",
+        "city": "Sertãozinho",
+        "state": "SP",
+        "opening_date": "2018-05-15",
+        "years_open": 8,
+        "opening_display": "8 anos (05/2018)",
+        "company_size_rfb": "EPP",
+        "registration_status": "Ativa",
+        "establishment_type": "Matriz",
+        "legal_nature": "LTDA",
+        "share_capital": 250000.0,
+        "tax_regime": "Não optante do Simples",
+        "full_address": "Rodovia Armando de Salles Oliveira, 1200, Galpão 2, Distrito Industrial, Sertãozinho, SP, 14175-000",
+        "cnpj": "11.222.333/0001-81",
+        "cnae_main": "4683400",
+        "cnae_description": "Comércio atacadista de defensivos agrícolas, adubos, fertilizantes e corretivos do solo"
+      },
+      "contact": {
+        "partners": [
+          "Carlos Eduardo Pereira"
+        ],
+        "landline": "(16) 3945-1020",
+        "mobile": "(16) 99123-4567",
+        "has_whatsapp": true,
+        "email": "",
+        "email_original": "fiscal@escritoriocontabilsp.com.br",
+        "email_verification": "Contabilidade (domínio/termo de contabilidade) — e-mail descartado",
+        "email_status": "accounting_discarded",
+        "website": ""
+      },
+      "google_maps": {
+        "profile_url": "",
+        "profile_name": "",
+        "rating": null,
+        "reviews_count": null,
+        "has_website": false,
+        "phone": "(16) 3945-1020",
+        "category": "",
+        "opening_hours": ""
+      },
+      "linkedin": {
+        "company_url": "",
+        "company_name": "",
+        "employee_range": "",
+        "decision_makers": [],
+        "partners_profile": "",
+        "posts_summary": "",
+        "last_post_date": ""
+      },
+      "instagram": {
+        "handle": "",
+        "profile_url": "",
+        "bio": "",
+        "bio_links": [],
+        "last_post_date": "",
+        "last_post_summary": "",
+        "owner_handle": "",
+        "owner_url": ""
+      }
+    }
+  },
+  {
+    "company_name": "Bella Pele Clínica de Estética Ltda",
+    "contact_name": "Mariana Alves Costa",
+    "contact_email": "bellapele.estetica@gmail.com",
+    "contact_phone": "(17) 99777-8899",
+    "cnpj": "22.333.444/0001-92",
+    "segment": "Empresa de estética",
+    "city": "São José do Rio Preto",
+    "state": "SP",
+    "website": "",
+    "source": "receita_federal",
+    "outbound_channel": "phone",
+    "enriched_at": "2026-12-23T21:41:14.056202+00:00",
+    "enrichment_data": {
+      "company": {
+        "segment": "Empresa de estética",
+        "city": "São José do Rio Preto",
+        "state": "SP",
+        "opening_date": "2021-02-01",
+        "years_open": 5,
+        "opening_display": "5 anos (02/2021)",
+        "company_size_rfb": "ME",
+        "registration_status": "Ativa",
+        "establishment_type": "Matriz",
+        "legal_nature": "LTDA",
+        "share_capital": 45000.0,
+        "tax_regime": "Simples Nacional",
+        "full_address": "Rua Bernardino de Campos, 3100, Redentora, São José do Rio Preto, SP, 15015-300",
+        "cnpj": "22.333.444/0001-92",
+        "cnae_main": "9602502",
+        "cnae_description": "Atividades de estética e outros serviços de cuidados com a beleza"
+      },
+      "contact": {
+        "partners": [
+          "Mariana Alves Costa"
+        ],
+        "landline": "",
+        "mobile": "(17) 99777-8899",
+        "has_whatsapp": true,
+        "email": "bellapele.estetica@gmail.com",
+        "email_original": "bellapele.estetica@gmail.com",
+        "email_verification": "Provedor gratuito (gmail.com), com nome da empresa",
+        "email_status": "gmail_match",
+        "website": ""
+      },
+      "google_maps": {
+        "profile_url": "",
+        "profile_name": "",
+        "rating": null,
+        "reviews_count": null,
+        "has_website": false,
+        "phone": "(17) 99777-8899",
+        "category": "",
+        "opening_hours": ""
+      },
+      "linkedin": {
+        "company_url": "",
+        "company_name": "",
+        "employee_range": "",
+        "decision_makers": [],
+        "partners_profile": "",
+        "posts_summary": "",
+        "last_post_date": ""
+      },
+      "instagram": {
+        "handle": "",
+        "profile_url": "",
+        "bio": "",
+        "bio_links": [],
+        "last_post_date": "",
+        "last_post_summary": "",
+        "owner_handle": "",
+        "owner_url": ""
+      }
+    }
+  },
+  {
+    "company_name": "Metalúrgica Franca Estruturas Metálicas S/A",
+    "contact_name": "Roberto Guimarães",
+    "contact_email": "comercial@metalfranca.com.br",
+    "contact_phone": "(16) 3721-9000",
+    "cnpj": "33.444.555/0001-03",
+    "segment": "Metalúrgica",
+    "city": "Franca",
+    "state": "SP",
+    "website": "https://metalfranca.com.br",
+    "source": "receita_federal",
+    "outbound_channel": "phone",
+    "enriched_at": "2026-12-23T21:41:14.056213+00:00",
+    "enrichment_data": {
+      "company": {
+        "segment": "Metalúrgica",
+        "city": "Franca",
+        "state": "SP",
+        "opening_date": "2012-08-20",
+        "years_open": 14,
+        "opening_display": "14 anos (08/2012)",
+        "company_size_rfb": "Demais",
+        "registration_status": "Ativa",
+        "establishment_type": "Matriz",
+        "legal_nature": "S.A. Fechada",
+        "share_capital": 1200000.0,
+        "tax_regime": "Não optante do Simples",
+        "full_address": "Avenida Presidente Vargas, 850, Cidade Nova, Franca, SP, 14401-110",
+        "cnpj": "33.444.555/0001-03",
+        "cnae_main": "2511000",
+        "cnae_description": "Fabricação de estruturas metálicas"
+      },
+      "contact": {
+        "partners": [
+          "Roberto Guimarães"
+        ],
+        "landline": "(16) 3721-9000",
+        "mobile": "",
+        "has_whatsapp": false,
+        "email": "comercial@metalfranca.com.br",
+        "email_original": "comercial@metalfranca.com.br",
+        "email_verification": "Domínio próprio, da empresa",
+        "email_status": "domain_company",
+        "website": "metalfranca.com.br"
+      },
+      "google_maps": {
+        "profile_url": "",
+        "profile_name": "",
+        "rating": null,
+        "reviews_count": null,
+        "has_website": true,
+        "phone": "(16) 3721-9000",
+        "category": "",
+        "opening_hours": ""
+      },
+      "linkedin": {
+        "company_url": "",
+        "company_name": "",
+        "employee_range": "",
+        "decision_makers": [],
+        "partners_profile": "",
+        "posts_summary": "",
+        "last_post_date": ""
+      },
+      "instagram": {
+        "handle": "",
+        "profile_url": "",
+        "bio": "",
+        "bio_links": [],
+        "last_post_date": "",
+        "last_post_summary": "",
+        "owner_handle": "",
+        "owner_url": ""
+      }
+    }
+  }
+]

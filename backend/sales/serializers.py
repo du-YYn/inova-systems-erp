@@ -1,10 +1,12 @@
+import copy
 import logging
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from rest_framework import serializers
 from core.logging_utils import mask_cpf_cnpj, mask_email, mask_phone
 from core.validators import validate_cpf, validate_cnpj
+from . import outbound
 from .models import (
     Customer, Prospect, Proposal, Contract, ProspectActivity,
     WinLossReason, ProspectMessage, ClientOnboarding,
@@ -126,7 +128,38 @@ class CustomerSerializer(serializers.ModelSerializer):
         ]
 
 
-class ProspectSerializer(serializers.ModelSerializer):
+class OutboundFieldsMixin:
+    """Validação compartilhada de UF e site (ProspectSerializer e item da
+    ingestão outbound)."""
+
+    def validate_state(self, value):
+        state = (value or '').strip().upper()
+        if state and state not in outbound.BRAZIL_STATES:
+            raise serializers.ValidationError('UF inválida: use a sigla de 2 letras (ex.: SP).')
+        return state
+
+    def validate_website(self, value):
+        if not value or not value.strip():
+            return ''
+        site = outbound.normalize_website(value)
+        if not site:
+            raise serializers.ValidationError(
+                'Site inválido: use um endereço http(s), por exemplo empresa.com.br.'
+            )
+        return site
+
+
+def _mask_email_value(value):
+    return mask_email(value) if value else value
+
+
+def _mask_phone_value(value):
+    if not value:
+        return value
+    return mask_phone(outbound.normalize_phone(value) or value)
+
+
+class ProspectSerializer(OutboundFieldsMixin, serializers.ModelSerializer):
     customer_name = serializers.CharField(
         source="customer.company_name", read_only=True
     )
@@ -145,6 +178,72 @@ class ProspectSerializer(serializers.ModelSerializer):
         default=list,
         allow_empty=True,
     )
+    # ── Prospecção outbound (Fase 1) ─────────────────────────────────────────
+    funnel = serializers.SerializerMethodField()
+    # CharField (e não o URLField do model) para aceitar 'empresa.com.br' e
+    # prefixar https:// em validate_website.
+    website = serializers.CharField(max_length=300, required=False, allow_blank=True)
+    # Aceita o CNPJ sem pontuação/com espaços; validate_cnpj grava formatado.
+    cnpj = serializers.CharField(max_length=32, required=False, allow_blank=True)
+
+    def get_funnel(self, obj):
+        return 'outbound' if obj.is_outbound else 'inbound'
+
+    def validate_cnpj(self, value):
+        """CNPJ numérico ou alfanumérico (2026), gravado no formato canônico.
+
+        O DV só é conferido quando o valor muda (D6): um CNPJ com DV inválido
+        gravado pela ingestão não trava a edição de outros campos do lead.
+        """
+        if not value or not value.strip():
+            return ''
+        canon = outbound.canonical_cnpj(value)
+        if canon is None:
+            raise serializers.ValidationError(
+                'CNPJ inválido: informe 14 caracteres (os 12 primeiros números ou '
+                'letras, os 2 últimos números), com ou sem pontuação.'
+            )
+        current = getattr(self.instance, 'cnpj', '') if self.instance is not None else ''
+        if canon != current:
+            if not outbound.cnpj_dv_ok(canon):
+                raise serializers.ValidationError('CNPJ inválido: os dígitos verificadores não conferem.')
+            dup = Prospect.objects.filter(cnpj=canon)
+            if self.instance is not None:
+                dup = dup.exclude(pk=self.instance.pk)
+            if dup.exists():
+                raise serializers.ValidationError('Já existe um prospect com este CNPJ.')
+        return canon
+
+    def validate_opt_out_requested(self, value):
+        """Marcar opt-out é livre para quem edita; RETIRAR (True → False) só
+        admin/manager (LGPD: o pedido do titular não pode ser desfeito por
+        qualquer operador). A transição é auditada em perform_update."""
+        if self.instance is not None and self.instance.opt_out_requested and value is False:
+            request = self.context.get('request')
+            role = getattr(getattr(request, 'user', None), 'role', None)
+            if role not in ('admin', 'manager'):
+                raise serializers.ValidationError('Só administradores e gerentes podem retirar o opt-out.')
+        return value
+
+    _CNPJ_CONSTRAINT = 'uniq_prospect_cnpj_not_blank'
+
+    def _save_guarding_cnpj(self, save):
+        """Corrida entre duas gravações do mesmo CNPJ: 400 amigável, não 500."""
+        try:
+            with transaction.atomic():
+                return save()
+        except IntegrityError as exc:
+            if self._CNPJ_CONSTRAINT in str(exc):
+                raise serializers.ValidationError({'cnpj': ['Já existe um prospect com este CNPJ.']})
+            raise
+
+    def create(self, validated_data):
+        return self._save_guarding_cnpj(lambda: super(ProspectSerializer, self).create(validated_data))
+
+    def update(self, instance, validated_data):
+        return self._save_guarding_cnpj(
+            lambda: super(ProspectSerializer, self).update(instance, validated_data)
+        )
 
     def get_referred_by_name(self, obj):
         if obj.referred_by_id:
@@ -195,7 +294,51 @@ class ProspectSerializer(serializers.ModelSerializer):
         if user and getattr(user, 'role', None) == 'viewer':
             for field in self._SENSITIVE_FIELDS:
                 data.pop(field, None)
+            if instance.is_outbound or self._has_enrichment(instance):
+                self._mask_outbound_pii(data)
         return data
+
+    # Viewer: no enrichment_data só vão as chaves do schema canônico (lista de
+    # permissão — extras como contact.email_original nunca saem) e estes
+    # contatos saem mascarados.
+    _VIEWER_MASKED_EMAILS = (('contact', 'email'),)
+    _VIEWER_MASKED_PHONES = (('contact', 'mobile'), ('contact', 'landline'), ('google_maps', 'phone'))
+
+    @staticmethod
+    def _has_enrichment(instance):
+        """Há enrichment_data não vazio? A listagem anota has_enrichment (o JSON
+        vem adiado); sem anotação e com o campo adiado, mascara por garantia."""
+        annotated = getattr(instance, 'has_enrichment', None)
+        if annotated is not None:
+            return bool(annotated)
+        if 'enrichment_data' in instance.get_deferred_fields():
+            return True
+        return bool(instance.enrichment_data)
+
+    @classmethod
+    def _mask_outbound_pii(cls, data):
+        """Viewer + lead outbound (base fria, sem relação com o titular):
+        e-mail e telefones mascarados. Lead inbound fica exatamente como hoje."""
+        if 'contact_email' in data:
+            data['contact_email'] = _mask_email_value(data['contact_email'])
+        if 'contact_phone' in data:
+            data['contact_phone'] = _mask_phone_value(data['contact_phone'])
+        if 'enrichment_data' not in data:
+            return  # listagem não traz o enrichment
+        source = data['enrichment_data'] if isinstance(data['enrichment_data'], dict) else {}
+        safe = {}
+        for block, schema in outbound.ENRICHMENT_SCHEMA.items():
+            raw = source.get(block)
+            raw = raw if isinstance(raw, dict) else {}
+            # cópia profunda: nunca mexer no dict do model
+            safe[block] = {key: copy.deepcopy(raw[key]) for key in schema if key in raw}
+        for block, key in cls._VIEWER_MASKED_EMAILS:
+            if isinstance(safe[block].get(key), str):
+                safe[block][key] = _mask_email_value(safe[block][key])
+        for block, key in cls._VIEWER_MASKED_PHONES:
+            if isinstance(safe[block].get(key), str):
+                safe[block][key] = _mask_phone_value(safe[block][key])
+        data['enrichment_data'] = safe
 
     def validate_referred_by(self, value):
         """S7B.2: mass-assignment — só admin/manager seta/altera referred_by.
@@ -298,6 +441,19 @@ class ProspectSerializer(serializers.ModelSerializer):
             "referred_by",
             "referred_by_name",
             "referred_by_partner_id",
+            # prospecção outbound (Fase 1)
+            "cnpj",
+            "segment",
+            "city",
+            "state",
+            "website",
+            "outbound_channel",
+            "last_contact_at",
+            "opt_out_requested",
+            "opt_out_at",
+            "enriched_at",
+            "enrichment_data",
+            "funnel",
             # meta
             "created_by",
             "created_by_name",
@@ -308,7 +464,100 @@ class ProspectSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "id", "created_by", "created_at", "updated_at",
             "meets_qualification", "days_since_created",
+            # dados de sistema: gravados pela ingestão / pelo save() do model
+            "enrichment_data", "enriched_at", "opt_out_at",
         ]
+
+
+class ProspectListSerializer(ProspectSerializer):
+    """Listagem (GET /prospects/): sem enrichment_data (até 32 KB por lead ×
+    500 itens). A ficha busca o detalhe por id."""
+
+    class Meta(ProspectSerializer.Meta):
+        fields = tuple(f for f in ProspectSerializer.Meta.fields if f != 'enrichment_data')
+
+
+class OutboundIngestItemSerializer(OutboundFieldsMixin, serializers.Serializer):
+    """Um item de POST /prospects/outbound-ingest/ (erros por item).
+
+    Campos fora desta lista (status, assigned_to, referred_by, opt_out_*,
+    temperature, created_by...) são ignorados: a ingestão nunca define status
+    além de 'outbound_base' na criação.
+    """
+    company_name = serializers.CharField(max_length=200)
+    contact_name = serializers.CharField(max_length=200, allow_blank=True, default='')
+    contact_email = serializers.EmailField(max_length=254, allow_blank=True, default='')
+    contact_phone = serializers.CharField(max_length=20, allow_blank=True, default='')
+    cnpj = serializers.CharField(max_length=32, allow_blank=True, default='')
+    segment = serializers.CharField(max_length=100, allow_blank=True, default='')
+    city = serializers.CharField(max_length=100, allow_blank=True, default='')
+    state = serializers.CharField(max_length=40, allow_blank=True, default='')
+    website = serializers.CharField(max_length=300, allow_blank=True, default='')
+    outbound_channel = serializers.ChoiceField(
+        choices=Prospect.OUTBOUND_CHANNEL_CHOICES, allow_blank=True, default='',
+    )
+    source = serializers.ChoiceField(
+        choices=[c for c in Prospect.SOURCE_CHOICES if c[0] in Prospect.OUTBOUND_SOURCES],
+        default='receita_federal',
+    )
+    enriched_at = serializers.DateTimeField(default=None)
+    enrichment_data = serializers.JSONField(default=dict)
+
+    def to_internal_value(self, data):
+        # null nos opcionais = ausente (o pipeline pode mandar null).
+        if isinstance(data, dict):
+            data = {k: v for k, v in data.items() if v is not None or k == 'company_name'}
+        return super().to_internal_value(data)
+
+    def validate_cnpj(self, value):
+        canon = outbound.canonical_cnpj(value)
+        if canon is None:
+            raise serializers.ValidationError(
+                'CNPJ malformado: informe 14 caracteres (os 12 primeiros números ou '
+                'letras, os 2 últimos números).'
+            )
+        return canon  # DV inválido não bloqueia: vira aviso 'cnpj_dv_invalido' (D6)
+
+    def validate_enrichment_data(self, value):
+        try:
+            return outbound.normalize_enrichment(value)
+        except (TypeError, ValueError) as exc:
+            raise serializers.ValidationError(str(exc))
+
+
+def validate_outbound_item(raw):
+    """Validador injetado em outbound.run_ingest: (validated, None) ou (None, errors)."""
+    ser = OutboundIngestItemSerializer(data=raw)
+    if ser.is_valid():
+        return dict(ser.validated_data), None
+    return None, ser.errors
+
+
+class OutboundIngestRequestSerializer(serializers.Serializer):
+    """Topo de POST /prospects/outbound-ingest/: inválido ⇒ 400."""
+    prospects = serializers.ListField(
+        child=serializers.DictField(), allow_empty=False,
+        max_length=outbound.MAX_INGEST_ITEMS,
+    )
+    dry_run = serializers.BooleanField(default=False)
+
+
+class DiscadorFilterSerializer(serializers.Serializer):
+    """Query string de GET /prospects/discador-csv/."""
+    status = serializers.CharField(required=False, allow_blank=True, max_length=600)
+    segment = serializers.CharField(required=False, allow_blank=True, max_length=100)
+    city = serializers.CharField(required=False, allow_blank=True, max_length=100)
+    outbound_channel = serializers.ChoiceField(
+        choices=Prospect.OUTBOUND_CHANNEL_CHOICES, required=False, allow_blank=True,
+    )
+
+    def validate_status(self, value):
+        parts = [p.strip() for p in (value or '').split(',') if p.strip()]
+        valid = {k for k, _ in Prospect.STATUS_CHOICES}
+        invalid = [p for p in parts if p not in valid]
+        if invalid:
+            raise serializers.ValidationError(f'Status desconhecido: {", ".join(invalid[:5])}.')
+        return parts
 
 
 class ServiceSerializer(serializers.ModelSerializer):

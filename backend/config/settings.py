@@ -244,6 +244,10 @@ REST_FRAMEWORK = {
         # cliente (STRIDE DoS/Info disclosure, doc 08 §8.1). Empilha com o
         # throttle por IP da view.
         'public_ticket': '5/hour',
+        # Prospecção outbound (Fase 1): ingestão em lote do pipeline (até 200
+        # itens por chamada) e exportação de telefones para o discador (PII).
+        'outbound_ingest': '120/hour',
+        'discador_export': '60/hour',
     },
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
 }
@@ -452,6 +456,9 @@ for subdomain in ['cadastro', 'parceiro']:
     if origin not in CORS_ALLOWED_ORIGINS:
         CORS_ALLOWED_ORIGINS.append(origin)
 CORS_ALLOW_CREDENTIALS = True
+# O frontend lê o nome do arquivo do CSV do discador (Content-Disposition);
+# sem expor o header, o navegador o esconde quando a API está em outro domínio.
+CORS_EXPOSE_HEADERS = ['Content-Disposition']
 
 # CSRF trusted origins (deve vir DEPOIS de CORS_ALLOWED_ORIGINS)
 #

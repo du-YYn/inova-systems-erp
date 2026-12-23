@@ -16,12 +16,13 @@ from reportlab.lib.units import cm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from core.audit import capture_exception, log_audit
-from rest_framework.throttling import AnonRateThrottle
+from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 
 from accounts.permissions import (
@@ -33,8 +34,10 @@ from .models import (
     Service, ProposalService,
     ContractService, ContractPaymentPlan,
 )
+from . import outbound
 from .serializers import (
-    CustomerSerializer, ProspectSerializer,
+    CustomerSerializer, ProspectSerializer, ProspectListSerializer,
+    OutboundIngestRequestSerializer, DiscadorFilterSerializer, validate_outbound_item,
     ProposalSerializer, ContractSerializer,
     ProspectActivitySerializer, WinLossReasonSerializer,
     WebsiteLeadSerializer, ProspectMessageSerializer,
@@ -116,6 +119,27 @@ def log_crm_activity(prospect, activity_type, subject, user, description=''):
         )
     except Exception as e:
         logger.warning(f"Falha ao registrar atividade CRM: {e}")
+
+
+class OutboundIngestThrottle(UserRateThrottle):
+    """Ingestão em lote (até 200 itens). Taxa em DEFAULT_THROTTLE_RATES
+    ('outbound_ingest'): cobre o pipeline e trava abuso de token vazado."""
+    scope = 'outbound_ingest'
+
+
+class DiscadorExportThrottle(UserRateThrottle):
+    """Exportação de PII (telefones) para o discador ('discador_export')."""
+    scope = 'discador_export'
+
+
+class PayloadTooLarge(APIException):
+    status_code = 413
+    default_detail = 'Corpo da requisição acima de 4 MB: envie lotes menores.'
+    default_code = 'payload_too_large'
+
+
+# Teto do corpo da ingestão, conferido pelo Content-Length ANTES do parse.
+MAX_INGEST_BODY_BYTES = 4 * 1024 * 1024
 
 
 class DynamicPageSizePagination(PageNumberPagination):
@@ -368,6 +392,10 @@ class CustomerViewSet(viewsets.ModelViewSet):
             'phone': customer.phone,
         }
 
+        customer_before_anonymize = Customer(
+            document=customer.document, email=customer.email, phone=customer.phone,
+        )
+
         # Hash determinístico curto (6 hex chars) para identificar registro anonimizado
         h = hashlib.sha256(f'{customer.id}:{customer.created_at}'.encode()).hexdigest()[:6].upper()
 
@@ -395,6 +423,9 @@ class CustomerViewSet(viewsets.ModelViewSet):
 
             # ── Prospects vinculados ao titular ──────────────────────────────
             prospects = list(customer.prospects.all())
+            # Supressão ANTES de limpar: a próxima ingestão não recria o lead
+            # (nem o cliente) a partir da base fria.
+            outbound.suppress_anonymized_customer(customer_before_anonymize, prospects)
             prospects_snapshot = [
                 {
                     'id': p.id,
@@ -411,9 +442,14 @@ class CustomerViewSet(viewsets.ModelViewSet):
                 p.contact_phone = ''
                 p.quiz_data = {}
                 p.meeting_transcript = ''
+                # Prospecção outbound (Fase 1): dados da empresa/contatos coletados
+                p.enrichment_data = {}
+                p.cnpj = ''
+                p.website = ''
                 p.save(update_fields=[
                     'contact_name', 'contact_email', 'contact_phone',
                     'quiz_data', 'meeting_transcript',
+                    'enrichment_data', 'cnpj', 'website',
                 ])
                 # Conteudo das mensagens (WhatsApp/e-mail/SMS) — PII livre.
                 messages_anonymized += ProspectMessage.objects.filter(
@@ -483,12 +519,48 @@ class ProspectViewSet(viewsets.ModelViewSet):
         'data_collection': 'Coleta de dados iniciada',
     }
 
+    # Ações de LISTAGEM que respeitam o funil (D2). Detalhe/edição/ações por id
+    # nunca filtram por funil — senão o PATCH do kanban outbound daria 404.
+    FUNNEL_FILTERED_ACTIONS = ('list', 'pipeline')
+
+    def get_serializer_class(self):
+        # Listagem sem enrichment_data (pesado); detalhe/create/update com ele.
+        if self.action == 'list':
+            return ProspectListSerializer
+        return super().get_serializer_class()
+
     def get_queryset(self):
         queryset = super().get_queryset()
-        prospect_status = self.request.query_params.get('status', None)
+        params = self.request.query_params
+        prospect_status = params.get('status', None)
         if prospect_status:
             queryset = queryset.filter(status=prospect_status)
+        if self.action == 'list':
+            # Sem carregar o JSON: só se há enrichment (máscara do viewer).
+            queryset = queryset.defer('enrichment_data').annotate(
+                has_enrichment=models.ExpressionWrapper(
+                    ~Q(enrichment_data={}), output_field=models.BooleanField(),
+                ),
+            )
+        if self.action in self.FUNNEL_FILTERED_ACTIONS:
+            queryset = outbound.filter_by_funnel(queryset, self._requested_funnel())
+            queryset = outbound.apply_outbound_filters(
+                queryset,
+                segment=(params.get('segment') or '').strip(),
+                city=(params.get('city') or '').strip(),
+                cnpj=(params.get('cnpj') or '').strip(),
+                outbound_channel=(params.get('outbound_channel') or '').strip(),
+            )
         return queryset
+
+    def _requested_funnel(self):
+        """funnel=inbound|outbound|all; sem o parâmetro, inbound (D2)."""
+        funnel = (self.request.query_params.get('funnel') or 'inbound').strip().lower()
+        if funnel not in outbound.FUNNEL_CHOICES:
+            raise ValidationError({'funnel': [
+                f'Valor inválido: use {", ".join(outbound.FUNNEL_CHOICES)}.'
+            ]})
+        return funnel
 
     def perform_create(self, serializer):
         prospect = serializer.save(created_by=self.request.user)
@@ -521,8 +593,32 @@ class ProspectViewSet(viewsets.ModelViewSet):
             to_label = dict(Prospect.STATUS_CHOICES).get(new_status, new_status)
             log_crm_activity(prospect, 'status_changed', f'{from_label} → {to_label}', self.request.user)
 
+    def _audit_opt_out_change(self, prospect, old_flag, old_at):
+        """Trilha LGPD das transições do opt-out (marcar e retirar)."""
+        outbound.audit_opt_out_transition(self.request.user, prospect, old_flag, old_at, request=self.request)
+
+    def perform_destroy(self, instance):
+        """DELETE auditado. A supressão do opt-out NÃO sai junto: vive em
+        ProspectOptOutSuppression (sem FK), regravada aqui por garantia."""
+        had_opt_out = instance.opt_out_requested or instance.status == 'opt_out'
+        if had_opt_out:
+            outbound.record_suppression(
+                outbound.prospect_identity_keys(instance), prospect_id=instance.pk, origin='opt_out',
+            )
+        log_audit(
+            self.request.user, action='prospect_deleted', resource_type='prospect', resource_id=instance.pk,
+            old_value={
+                'status': instance.status, 'source': instance.source,
+                'funnel': 'outbound' if instance.is_outbound else 'inbound',
+                'opt_out_requested': bool(had_opt_out),
+            },
+            request=self.request,
+        )
+        instance.delete()
+
     def perform_update(self, serializer):
         from rest_framework.exceptions import ValidationError as DRFValidationError
+        old_opt_out = (serializer.instance.opt_out_requested, serializer.instance.opt_out_at)
         old_status = serializer.instance.status if serializer.instance else None
         new_status = serializer.validated_data.get('status', old_status)
 
@@ -557,6 +653,7 @@ class ProspectViewSet(viewsets.ModelViewSet):
             })
 
         instance = serializer.save()
+        self._audit_opt_out_change(instance, *old_opt_out)
         # Log status change (atividade CRM + trilha de auditoria)
         if old_status and old_status != instance.status:
             self._log_status_activity(instance, old_status, instance.status)
@@ -565,6 +662,8 @@ class ProspectViewSet(viewsets.ModelViewSet):
             'scheduled', 'pre_meeting', 'meeting_done', 'meeting_1_done',
             'tech_analysis', 'meeting_2_done', 'proposal', 'won',
             'data_collection', 'production',
+            # outbound (Fase 1): reunião marcada/confirmada = lead quente
+            'outbound_meeting_scheduled', 'outbound_meeting_confirmed',
         )
         if instance.status in hot_statuses and instance.temperature != 'hot':
             instance.temperature = 'hot'
@@ -911,18 +1010,33 @@ class ProspectViewSet(viewsets.ModelViewSet):
         ).values('id', 'number', 'description', 'total', 'due_date', 'status')
         return Response(list(invoices))
 
+    INBOUND_PIPELINE_ORDER = (
+        # caminho principal v32 (12 etapas)
+        'new', 'qualifying', 'qualified', 'meeting_invite',
+        'scheduled', 'pre_meeting', 'meeting_1_done', 'tech_analysis',
+        'meeting_2_done', 'proposal', 'won', 'data_collection',
+        # ramos
+        'disqualified', 'no_show', 'follow_up',
+        # legados
+        'meeting_done', 'production', 'concluded', 'not_closed', 'lost',
+    )
+    # Colunas do kanban outbound (Fase 1), na ordem da tela.
+    OUTBOUND_PIPELINE_ORDER = (
+        *Prospect.OUTBOUND_STATUSES,
+        'meeting_1_done', 'no_show', 'follow_up', 'won', 'lost', 'opt_out',
+    )
+
     @action(detail=False, methods=['get'])
     def pipeline(self, request):
-        STATUS_ORDER = [
-            # caminho principal v32 (12 etapas)
-            'new', 'qualifying', 'qualified', 'meeting_invite',
-            'scheduled', 'pre_meeting', 'meeting_1_done', 'tech_analysis',
-            'meeting_2_done', 'proposal', 'won', 'data_collection',
-            # ramos
-            'disqualified', 'no_show', 'follow_up',
-            # legados
-            'meeting_done', 'production', 'concluded', 'not_closed', 'lost',
-        ]
+        funnel = self._requested_funnel()
+        if funnel == 'outbound':
+            STATUS_ORDER = self.OUTBOUND_PIPELINE_ORDER
+        elif funnel == 'all':
+            STATUS_ORDER = self.INBOUND_PIPELINE_ORDER + tuple(
+                s for s in self.OUTBOUND_PIPELINE_ORDER if s not in self.INBOUND_PIPELINE_ORDER
+            )
+        else:
+            STATUS_ORDER = self.INBOUND_PIPELINE_ORDER
         pipeline = self.get_queryset().values('status').annotate(
             count=Count('id'),
             total_value=Sum('estimated_value')
@@ -933,6 +1047,81 @@ class ProspectViewSet(viewsets.ModelViewSet):
             for s in STATUS_ORDER
         ]
         return Response(ordered)
+
+    # ── Prospecção Fria Outbound (Fase 1) ───────────────────────────────────
+
+    @action(
+        detail=False, methods=['post'], url_path='outbound-ingest',
+        throttle_classes=[UserRateThrottle, OutboundIngestThrottle],
+    )
+    def outbound_ingest(self, request):
+        """Ingestão idempotente de leads outbound (pipeline de prospecção).
+
+        Permissão: a do viewset (POST = admin ou manager/operator do comercial).
+        Contrato completo em docs/prospeccao-outbound-fase1.md.
+        """
+        try:
+            declared = int(request.META.get('CONTENT_LENGTH') or 0)
+        except (TypeError, ValueError):
+            declared = 0
+        if declared > MAX_INGEST_BODY_BYTES:
+            raise PayloadTooLarge()  # sem ler o corpo
+        ser = OutboundIngestRequestSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        dry_run = ser.validated_data['dry_run']
+        result = outbound.run_ingest(
+            ser.validated_data['prospects'], user=request.user, dry_run=dry_run,
+            validate_item=validate_outbound_item,
+        )
+        counts = {k: result[k] for k in ('total', 'created', 'updated', 'skipped_opt_out', 'skipped_existing')}
+        counts['errors'] = len(result['errors'])
+        logger.info('outbound_ingest dry_run=%s %s', dry_run, counts)
+        if not dry_run:
+            ids = {
+                f'{action}_ids': [i['prospect_id'] for i in result['items'] if i['action'] == action][:200]
+                for action in ('created', 'updated')
+            }
+            log_audit(
+                request.user, action='prospect_outbound_ingest', resource_type='prospect',
+                details=' '.join(f'{k}={v}' for k, v in counts.items()),
+                new_value={**counts, **ids}, request=request,
+            )
+        return Response(result)
+
+    @action(
+        detail=False, methods=['get'], url_path='discador-csv',
+        throttle_classes=[UserRateThrottle, DiscadorExportThrottle],
+    )
+    def discador_csv(self, request):
+        """CSV para o Discador.apk: funil outbound, sem opt-out, telefone E.164.
+
+        Exporta PII (telefone): mesma regra LGPD do data-export de clientes.
+        """
+        if not CustomerViewSet._can_export_pii(request.user):
+            raise PermissionDenied('Sem permissão para exportar contatos (LGPD).')
+        ser = DiscadorFilterSerializer(data=request.query_params)
+        ser.is_valid(raise_exception=True)
+        filters = ser.validated_data
+        rows = outbound.discador_rows(outbound.discador_queryset(**filters))
+        content = outbound.render_discador_csv(rows)
+
+        stamp = timezone.localtime().strftime('%Y%m%d-%H%M')
+        response = HttpResponse(content.encode('utf-8'), content_type='text/csv; charset=utf-8')
+        response['Content-Disposition'] = f'attachment; filename="discador-outbound-{stamp}.csv"'
+        response['Cache-Control'] = 'no-store'
+
+        applied = {k: (','.join(v) if isinstance(v, list) else v) for k, v in filters.items() if v}
+        log_audit(
+            request.user, action='prospect_discador_export', resource_type='prospect',
+            details=f'rows={len(rows)} ' + ' '.join(f'{k}={v}' for k, v in sorted(applied.items())),
+            new_value={'rows': len(rows), 'filters': applied}, request=request,
+        )
+        return response
+
+    @action(detail=False, methods=['get'], url_path='outbound-facets')
+    def outbound_facets(self, request):
+        """Opções completas dos filtros rápidos do funil outbound (D5)."""
+        return Response(outbound.outbound_facets())
 
     @action(detail=True, methods=['post'])
     def qualify(self, request, pk=None):
