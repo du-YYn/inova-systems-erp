@@ -1807,7 +1807,12 @@ export default function FunilTab() {
                   <div key={prospect.id} className="p-4 hover:bg-gray-50 dark:hover:bg-gray-700/50/60 transition-colors">
                     <div className="flex items-start justify-between mb-1">
                       <div>
-                        <p className="font-semibold text-gray-900 dark:text-gray-100 text-sm"><Sensitive>{prospect.company_name}</Sensitive></p>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <p className="font-semibold text-gray-900 dark:text-gray-100 text-sm"><Sensitive>{prospect.company_name}</Sensitive></p>
+                          {(prospect.opt_out_requested || prospect.status === 'opt_out') && (
+                              <Badge variant="error">Opt-out<span className="sr-only">: não contatar</span></Badge>
+                          )}
+                        </div>
                         <p className="text-xs text-gray-400 dark:text-gray-500"><Sensitive>{prospect.contact_name}</Sensitive> · <Sensitive>{prospect.contact_email}</Sensitive></p>
                         {prospect.funnel === 'outbound' && (prospect.segment || prospect.city) && (
                           <p className="text-xs text-gray-500 dark:text-gray-400">{[prospect.segment, cityUf(prospect.city, prospect.state)].filter(Boolean).join(' · ')}</p>
@@ -1887,7 +1892,12 @@ export default function FunilTab() {
                         </td>
                         {/* Empresa + qualif badges */}
                         <td className="px-4 py-3">
-                          <p className="font-semibold text-gray-900 dark:text-gray-100 text-sm"><Sensitive>{prospect.company_name}</Sensitive></p>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="font-semibold text-gray-900 dark:text-gray-100 text-sm"><Sensitive>{prospect.company_name}</Sensitive></p>
+                            {(prospect.opt_out_requested || prospect.status === 'opt_out') && (
+                              <Badge variant="error">Opt-out<span className="sr-only">: não contatar</span></Badge>
+                            )}
+                          </div>
                           {prospect.funnel === 'outbound' && (prospect.segment || prospect.city) && (
                             <p className="text-xs text-gray-500 dark:text-gray-400">{[prospect.segment, cityUf(prospect.city, prospect.state)].filter(Boolean).join(' · ')}</p>
                           )}
