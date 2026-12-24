@@ -1,10 +1,10 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   Plus, Search, Edit, Trash2, TrendingUp, X, LayoutList,
   Kanban, ChevronDown, UserPlus, CheckCircle, Calendar, Target, GripVertical, FileText,
-  Phone, Mail, MessageSquare, Monitor, Linkedin, Clock, Send,
+  Phone, Mail, MessageSquare, Monitor, Linkedin, Clock, Send, Contact,
 } from 'lucide-react';
 import { DndContext, DragOverlay, rectIntersection, PointerSensor, useDroppable, useSensor, useSensors, DragStartEvent, DragEndEvent } from '@dnd-kit/core';
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
@@ -15,16 +15,28 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Pagination } from '@/components/ui/Pagination';
 import { Button } from '@/components/ui/Button';
 import FocusTrap from '@/components/ui/FocusTrap';
-import { Badge } from '@/components/ui/Badge';
+import { Badge, type BadgeVariant } from '@/components/ui/Badge';
 import { Sensitive } from '@/components/ui/Sensitive';
 import { useDemoMode } from '@/components/ui/DemoContext';
 import { MultiSelect } from '@/components/ui/MultiSelect';
 import ProposalFormModal from './ProposalFormModal';
 import { ChatModal } from '@/components/crm/ChatModal';
 import OnboardingLinkSection from '@/components/crm/OnboardingLinkSection';
-import api from '@/lib/api';
+import api, { ApiError } from '@/lib/api';
 import { safeHref } from '@/lib/url';
 import { moneyDiv, moneySplit } from '@/lib/money';
+import { useCurrentUser } from '@/lib/useCurrentUser';
+import ProspectEnrichmentCard from './ProspectEnrichmentCard';
+import OutboundPipeline, { type OutboundLoadState } from './OutboundPipeline';
+import OutboundFilterBar, { type FacetsState } from './OutboundFilterBar';
+import {
+  type Funnel, type OutboundFacets, type OutboundFilters,
+  FUNNEL_STORAGE_KEY, EMPTY_OUTBOUND_FILTERS, OUTBOUND_DROP_STATUSES, OUTBOUND_BULK_STATUSES,
+  OUTBOUND_STATUS_LABELS, OUTBOUND_STATUS_COLORS, OUTBOUND_STATUS_BADGE, OUTBOUND_SOURCE_OPTIONS,
+  OUTBOUND_CHANNEL_OPTIONS, BRAZIL_STATES, SEGMENT_SUGGESTIONS,
+  outboundFilterParams, hasOutboundFilters, channelLabel, cityUf, formatDateBR, formatPhoneBR,
+  maskCnpj, plural,
+} from './outbound';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -90,6 +102,20 @@ interface Prospect {
   last_message: string;
   last_message_at: string | null;
   days_since_created: number;
+  // Prospecção outbound (Fase 1). A listagem não traz enrichment_data (só o
+  // detalhe, que a ficha busca).
+  cnpj: string;
+  segment: string;
+  city: string;
+  state: string;
+  website: string;
+  outbound_channel: string;
+  last_contact_at: string | null;
+  opt_out_requested: boolean;
+  opt_out_at: string | null;
+  enriched_at: string | null;
+  enrichment_data?: unknown;
+  funnel?: Funnel;
 }
 
 interface ProspectForm {
@@ -128,10 +154,17 @@ interface ProspectForm {
   meeting_2_scheduled_at: string;
   meeting_2_link: string;
   meeting_2_attended: boolean | null;
+  // Seção "Prospecção outbound"
+  cnpj: string;
+  segment: string;
+  city: string;
+  state: string;
+  website: string;
+  outbound_channel: string;
+  opt_out_requested: boolean;
 }
 
 type ViewMode = 'list' | 'pipeline';
-type BadgeVariant = 'success' | 'warning' | 'error' | 'info' | 'purple' | 'gold' | 'neutral';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -194,6 +227,8 @@ const statusColors: Record<string, string> = {
   lost: 'bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-200',
   follow_up: 'bg-orange-100 text-orange-800',
   opt_out: 'bg-zinc-200 text-zinc-800',
+  // Prospecção outbound (só cor do badge; as listas de opção não mudam)
+  ...OUTBOUND_STATUS_COLORS,
 };
 
 const statusBadgeVariant: Record<string, BadgeVariant> = {
@@ -221,6 +256,12 @@ const statusBadgeVariant: Record<string, BadgeVariant> = {
   lost: 'neutral',
   follow_up: 'warning',
   opt_out: 'neutral',
+  outbound_base: OUTBOUND_STATUS_BADGE.outbound_base,
+  outbound_prospecting: OUTBOUND_STATUS_BADGE.outbound_prospecting,
+  outbound_in_conversation: OUTBOUND_STATUS_BADGE.outbound_in_conversation,
+  outbound_pre_qualified: OUTBOUND_STATUS_BADGE.outbound_pre_qualified,
+  outbound_meeting_scheduled: OUTBOUND_STATUS_BADGE.outbound_meeting_scheduled,
+  outbound_meeting_confirmed: OUTBOUND_STATUS_BADGE.outbound_meeting_confirmed,
 };
 
 const PROJECT_TYPE_LABELS: Record<string, string> = {
@@ -313,6 +354,33 @@ const temperatureColors: Record<string, string> = {
   cold: 'bg-blue-100 text-blue-700',
 };
 
+// ─── Opções de status por funil ──────────────────────────────────────────────
+// Inbound: exatamente as opções de sempre (chaves e ordem do statusLabels).
+// O statusLabels NÃO ganha os status outbound para estas listas não mudarem.
+const INBOUND_STATUS_OPTIONS: [string, string][] = Object.entries(statusLabels);
+const OUTBOUND_STATUS_OPTIONS: [string, string][] =
+  OUTBOUND_DROP_STATUSES.map(s => [s, OUTBOUND_STATUS_LABELS[s]]);
+const OUTBOUND_BULK_OPTIONS: [string, string][] =
+  OUTBOUND_BULK_STATUSES.map(s => [s, OUTBOUND_STATUS_LABELS[s]]);
+
+/** Rótulo de status para exibir (badge): no lead outbound, o rótulo do outbound. */
+const statusLabelOf = (status: string, funnel?: string): string =>
+  (funnel === 'outbound' ? OUTBOUND_STATUS_LABELS[status] : undefined)
+  ?? statusLabels[status] ?? OUTBOUND_STATUS_LABELS[status] ?? status;
+
+/** Rótulo da origem, incluindo as origens outbound (fora do select inbound). */
+const sourceLabelOf = (source: string): string =>
+  sourceOptions.find(s => s.value === source)?.label
+  ?? OUTBOUND_SOURCE_OPTIONS.find(s => s.value === source)?.label
+  ?? source;
+
+/** Telefone formatado só no lead outbound (o importado vem em E.164). */
+const phoneOf = (p: Pick<Prospect, 'contact_phone' | 'funnel'>) =>
+  p.funnel === 'outbound' ? formatPhoneBR(p.contact_phone) : p.contact_phone;
+
+const OUTBOUND_TEXT_FIELDS = ['cnpj', 'segment', 'city', 'state', 'website', 'outbound_channel'] as const;
+type OutboundFieldErrors = Partial<Record<(typeof OUTBOUND_TEXT_FIELDS)[number] | 'opt_out_requested', string>>;
+
 const EMPTY_FORM: ProspectForm = {
   // Seção 1
   company_name: '',
@@ -349,6 +417,22 @@ const EMPTY_FORM: ProspectForm = {
   meeting_2_scheduled_at: '',
   meeting_2_link: '',
   meeting_2_attended: null,
+  // Seção "Prospecção outbound" (vazia: não entra no payload do inbound)
+  cnpj: '',
+  segment: '',
+  city: '',
+  state: '',
+  website: '',
+  outbound_channel: '',
+  opt_out_requested: false,
+};
+
+/** "Novo Lead" no funil outbound: Base, Receita Federal, frio. */
+const OUTBOUND_EMPTY_FORM: ProspectForm = {
+  ...EMPTY_FORM,
+  status: 'outbound_base',
+  source: 'receita_federal',
+  temperature: 'cold',
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -414,6 +498,7 @@ function Section({ title, color, defaultOpen = true, children }: {
     purple: { bg: 'bg-purple-50/50 dark:bg-purple-900/30', border: 'border-purple-100 dark:border-purple-700/50', text: 'text-purple-700 dark:text-purple-300' },
     amber:  { bg: 'bg-amber-50/50 dark:bg-amber-900/30',  border: 'border-amber-100 dark:border-amber-700/50',  text: 'text-amber-700 dark:text-amber-300'   },
     green:  { bg: 'bg-green-50/50 dark:bg-green-900/30',  border: 'border-green-100 dark:border-green-700/50',  text: 'text-green-700 dark:text-green-300'   },
+    sky:    { bg: 'bg-sky-50/50 dark:bg-sky-900/30',      border: 'border-sky-100 dark:border-sky-700/50',      text: 'text-sky-700 dark:text-sky-300'       },
   };
   const { bg, border, text } = colors[color] || colors.blue;
 
@@ -507,6 +592,32 @@ export default function FunilTab() {
 
   // Pipeline / KPI state (full dataset)
   const [allProspects, setAllProspects] = useState<Prospect[]>([]);
+
+  // ── Funil: "Funil Comercial (Inbound)" (padrão) | "Prospecção Outbound" ──
+  // A escolha mora no endereço (?funil=outbound, com os filtros) e no
+  // localStorage. As buscas esperam prefsReady para não buscar o funil errado.
+  const [funnel, setFunnel] = useState<Funnel>('inbound');
+  const funnelRef = useRef<Funnel>('inbound');
+  funnelRef.current = funnel;
+  const [prefsReady, setPrefsReady] = useState(false);
+  const isOutbound = funnel === 'outbound';
+  const [outboundFilters, setOutboundFilters] = useState<OutboundFilters>(EMPTY_OUTBOUND_FILTERS);
+  const [facets, setFacets] = useState<OutboundFacets | null>(null);
+  const [facetsState, setFacetsState] = useState<FacetsState>('loading');
+  const [allCount, setAllCount] = useState(0);
+  const [allLoadState, setAllLoadState] = useState<OutboundLoadState>('loading');
+  const [pipelineCounts, setPipelineCounts] = useState<Record<string, number> | null>(null);
+  const [enrichmentProspect, setEnrichmentProspect] = useState<Prospect | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [formErrors, setFormErrors] = useState<OutboundFieldErrors>({});
+  const listSeq = useRef(0);
+  const allSeq = useRef(0);
+  const { role } = useCurrentUser();
+  // Exportar contatos (LGPD) e retirar opt-out: regras do backend; a tela só espelha.
+  // Enquanto o usuário carrega (role null) não decide nada: sem botão piscando
+  // para viewer e sem travar o opt-out de admin por um instante.
+  const canExportDiscador = role != null && role !== 'viewer' && role !== 'partner';
+  const canRemoveOptOut = role === 'admin' || role === 'manager';
 
   // UI state
   const [viewMode, setViewMode] = useState<ViewMode>('list');
@@ -616,43 +727,154 @@ export default function FunilTab() {
   // ─── Data fetching ────────────────────────────────────────────────────────
 
   const fetchProspects = useCallback(async () => {
+    if (!prefsReady) return;
+    const seq = ++listSeq.current;
     setLoading(true);
     try {
-      const params: Record<string, string> = { page: String(page), page_size: String(PAGE_SIZE) };
+      const params: Record<string, string> = { page: String(page), page_size: String(PAGE_SIZE), funnel };
+      if (funnel === 'outbound') Object.assign(params, outboundFilterParams(outboundFilters));
       if (search) params.search = search;
       const data = await api.get<{ results?: Prospect[]; count?: number }>('/sales/prospects/', params);
+      if (seq !== listSeq.current) return; // resposta de um funil/filtro anterior
       setProspects(Array.isArray(data.results ?? data) ? (data.results ?? data) as Prospect[] : []);
       setTotal(data.count ?? (data.results ?? data as unknown as Prospect[]).length);
     } catch (err) {
-      console.error('[FunilTab] prospects error:', err);
+      if (seq === listSeq.current) console.error('[FunilTab] prospects error:', err);
     } finally {
-      setLoading(false);
+      if (seq === listSeq.current) setLoading(false);
     }
-  }, [page, search]);
+  }, [page, search, funnel, outboundFilters, prefsReady]);
+
+  const fetchFacets = useCallback(async () => {
+    setFacetsState(prev => (prev === 'ready' ? 'ready' : 'loading'));
+    try {
+      const data = await api.get<OutboundFacets>('/sales/prospects/outbound-facets/');
+      setFacets(data);
+      setFacetsState('ready');
+    } catch {
+      setFacetsState('error');
+    }
+  }, []);
 
   const fetchAllProspects = useCallback(async () => {
-    try {
-      const data = await api.get<{ results?: Prospect[] }>('/sales/prospects/', { page_size: '500' });
-      setAllProspects(Array.isArray(data.results ?? data) ? (data.results ?? data) as Prospect[] : []);
-    } catch { /* silent */ }
+    if (!prefsReady) return;
+    const seq = ++allSeq.current;
+    if (funnel === 'inbound') {
+      try {
+        const data = await api.get<{ results?: Prospect[] }>('/sales/prospects/', { page_size: '500', funnel: 'inbound' });
+        if (seq !== allSeq.current) return;
+        setAllProspects(Array.isArray(data.results ?? data) ? (data.results ?? data) as Prospect[] : []);
+      } catch { /* silent */ }
+      return;
+    }
+    // Outbound: kanban (até 500), contagem exata por etapa e opções dos filtros.
+    setAllLoadState('loading');
+    const filterParams = outboundFilterParams(outboundFilters);
+    const [listRes, pipeRes] = await Promise.allSettled([
+      api.get<{ results?: Prospect[]; count?: number }>('/sales/prospects/', { page_size: '500', funnel: 'outbound', ...filterParams }),
+      api.get<{ status: string; count: number }[]>('/sales/prospects/pipeline/', { funnel: 'outbound', ...filterParams }),
+    ]);
+    if (seq !== allSeq.current) return;
+    if (listRes.status === 'fulfilled') {
+      const data = listRes.value;
+      const list = Array.isArray(data.results ?? data) ? (data.results ?? data) as Prospect[] : [];
+      setAllProspects(list);
+      setAllCount(data.count ?? list.length);
+      setAllLoadState('ready');
+    } else {
+      // Os cards ficam os de antes (com faixa de erro no kanban); as contagens
+      // voltam a ser as locais para baterem com os cards à vista.
+      setAllLoadState('error');
+    }
+    // Sem a contagem do servidor (ou sem a lista nova), as colunas usam a contagem local.
+    setPipelineCounts(
+      listRes.status === 'fulfilled' && pipeRes.status === 'fulfilled' && Array.isArray(pipeRes.value)
+        ? Object.fromEntries(pipeRes.value.map(r => [r.status, r.count]))
+        : null,
+    );
+  }, [funnel, outboundFilters, prefsReady]);
+
+  // Opções dos filtros: ao entrar no outbound e depois de criar/editar/excluir
+  // (refreshFacetsIfOutbound), não a cada arrastar.
+  useEffect(() => {
+    if (prefsReady && funnel === 'outbound') fetchFacets();
+  }, [prefsReady, funnel, fetchFacets]);
+  const refreshFacetsIfOutbound = () => { if (funnelRef.current === 'outbound') fetchFacets(); };
+
+  // Lê a escolha do funil (endereço > localStorage) uma vez, no navegador.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const fromUrl = params.get('funil');
+    let stored: string | null = null;
+    try { stored = window.localStorage.getItem(FUNNEL_STORAGE_KEY); } catch { /* modo privado */ }
+    const chosen: Funnel = fromUrl === 'outbound' || fromUrl === 'inbound'
+      ? fromUrl
+      : stored === 'outbound' ? 'outbound' : 'inbound';
+    setFunnel(chosen);
+    if (chosen === 'outbound') {
+      setOutboundFilters({
+        segment: params.get('segmento') ?? '',
+        city: params.get('cidade') ?? '',
+        channel: params.get('canal') ?? '',
+      });
+    }
+    setPrefsReady(true);
   }, []);
+
+  // Grava a escolha e os filtros no endereço (voltar/recarregar devolve a tela).
+  useEffect(() => {
+    if (!prefsReady) return;
+    try { window.localStorage.setItem(FUNNEL_STORAGE_KEY, funnel); } catch { /* modo privado */ }
+    const url = new URL(window.location.href);
+    const put = (key: string, value: string) => (value ? url.searchParams.set(key, value) : url.searchParams.delete(key));
+    put('funil', funnel === 'outbound' ? 'outbound' : '');
+    put('segmento', funnel === 'outbound' ? outboundFilters.segment : '');
+    put('cidade', funnel === 'outbound' ? outboundFilters.city : '');
+    put('canal', funnel === 'outbound' ? outboundFilters.channel : '');
+    if (url.toString() !== window.location.href) {
+      window.history.replaceState(window.history.state, '', url.toString());
+    }
+  }, [funnel, outboundFilters, prefsReady]);
+
+  const switchFunnel = (next: Funnel) => {
+    if (next === funnel) return;
+    setFunnel(next);
+    setPage(1);
+    setSelectedIds(new Set());
+    setProspects([]);
+    setAllProspects([]);
+    setTotal(0);
+    setAllCount(0);
+    setPipelineCounts(null);
+    setAllLoadState('loading');
+    setViewingProspect(null);
+    setFilterStatus(''); // as opções de status mudam de um funil para o outro
+    if (next === 'inbound') setOutboundFilters(EMPTY_OUTBOUND_FILTERS);
+  };
+
+  const changeOutboundFilters = (next: OutboundFilters) => {
+    setOutboundFilters(next);
+    setPage(1);
+    setSelectedIds(new Set());
+  };
 
   useEffect(() => { fetchProspects(); }, [fetchProspects]);
   // Always keep allProspects fresh for KPIs + pipeline
   useEffect(() => { fetchAllProspects(); }, [fetchAllProspects]);
 
   // Busca atividades sempre que um lead é aberto no drawer
+  const viewingId = viewingProspect?.id;
   useEffect(() => {
-    if (!viewingProspect) { setActivities([]); setShowActivityForm(false); return; }
+    if (viewingId == null) { setActivities([]); setShowActivityForm(false); return; }
     setLoadingActivities(true);
-    api.get<{ results?: Activity[] }>('/sales/prospect-activities/', { prospect: String(viewingProspect.id) })
+    api.get<{ results?: Activity[] }>('/sales/prospect-activities/', { prospect: String(viewingId) })
       .then(data => {
         const list = data.results ?? data;
         setActivities(Array.isArray(list) ? list as Activity[] : []);
       })
       .catch(() => {})
       .finally(() => setLoadingActivities(false));
-  }, [viewingProspect?.id]);
+  }, [viewingId]);
 
   useEffect(() => {
     const id = setTimeout(() => { setSearch(searchInput); setPage(1); }, 400);
@@ -661,8 +883,10 @@ export default function FunilTab() {
 
   // ─── Keyboard shortcuts ─────────────────────────────────────────────────
 
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
+  // O ouvinte é registrado uma vez e chama sempre a versão mais nova do
+  // atalho (ref), para o Esc enxergar o estado atual de cada diálogo.
+  const shortcutRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  shortcutRef.current = (e: KeyboardEvent) => {
       // Ctrl+N or Cmd+N — new lead
       if ((e.ctrlKey || e.metaKey) && e.key === 'n') {
         e.preventDefault();
@@ -674,18 +898,25 @@ export default function FunilTab() {
         const searchEl = document.querySelector<HTMLInputElement>('input[placeholder*="Buscar"]');
         searchEl?.focus();
       }
-      // Escape — close modals
+      // Escape — fecha um por vez: chat → modais → ficha → formulário → drawer.
+      // (Com o foco dentro de um FocusTrap, ele mesmo fecha e o Esc não chega aqui.)
       if (e.key === 'Escape') {
         if (chatProspect) setChatProspect(null);
         else if (lossModalProspect) setLossModalProspect(null);
         else if (followUpModalProspect) setFollowUpModalProspect(null);
+        else if (wonModalProspect) { if (!onboardingLink) setWonModalProspect(null); }
+        else if (concludeProspect) setConcludeProspect(null);
+        else if (confirmDelete) setConfirmDelete(null);
+        else if (enrichmentProspect) setEnrichmentProspect(null);
         else if (showModal) setShowModal(false);
         else if (viewingProspect) setViewingProspect(null);
       }
-    };
+  };
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => shortcutRef.current(e);
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [showModal, chatProspect, lossModalProspect, followUpModalProspect]);
+  }, []);
 
   // ─── Drag-and-drop handlers ──────────────────────────────────────────────
 
@@ -701,6 +932,19 @@ export default function FunilTab() {
 
     const prospect = (active.data.current as { prospect: Prospect }).prospect;
     let targetStatus = over.id as string;
+
+    // Funil outbound: cada coluna (e cada área de "Ganho / Perdido") é um status.
+    if (funnel === 'outbound') {
+      if (targetStatus.startsWith('prospect-')) {
+        const targetId = Number(targetStatus.replace('prospect-', ''));
+        const targetProspect = allProspects.find(p => p.id === targetId);
+        if (!targetProspect) return;
+        targetStatus = targetProspect.status;
+      }
+      if (!OUTBOUND_DROP_STATUSES.includes(targetStatus) || prospect.status === targetStatus) return;
+      handleStatusChange(prospect, targetStatus);
+      return;
+    }
 
     // Se caiu em cima de outro card (id = "prospect-123"), resolve a coluna pelo status desse card
     if (targetStatus.startsWith('prospect-')) {
@@ -746,16 +990,29 @@ export default function FunilTab() {
   const kpiWonCount = wonProspects.length;
   const kpiWonValue = wonProspects.reduce((acc, p) => acc + (p.estimated_value || 0), 0);
 
+  // KPIs do outbound: contagem exata do servidor (pipeline), ou local se faltar.
+  const outboundCount = (statuses: string[]) => statuses.reduce(
+    (acc, st) => acc + (pipelineCounts?.[st] ?? allProspects.filter(p => p.status === st).length), 0,
+  );
+  const kpiOutBase = outboundCount(['outbound_base']);
+  const kpiOutProspecting = outboundCount(['outbound_prospecting', 'outbound_in_conversation', 'outbound_pre_qualified']);
+  const kpiOutMeetings = outboundCount(['outbound_meeting_scheduled', 'outbound_meeting_confirmed', 'meeting_1_done']);
+  const kpiOutWon = outboundCount(['won']);
+
   // ─── Modal helpers ────────────────────────────────────────────────────────
 
-  const openNewModal = () => {
+  const openNewModal = useCallback(() => {
     setEditingProspect(null);
-    setFormData(EMPTY_FORM);
+    setFormErrors({});
+    // funnelRef: o atalho Ctrl+N guarda uma versão antiga desta função.
+    setFormData(funnelRef.current === 'outbound' ? OUTBOUND_EMPTY_FORM : EMPTY_FORM);
     setShowModal(true);
-  };
+  }, []);
 
-  const openEditModal = (p: Prospect) => {
+  // useCallback: handler estável para os cards memorizados do kanban outbound.
+  const openEditModal = useCallback((p: Prospect) => {
     setEditingProspect(p);
+    setFormErrors({});
     setFormData({
       company_name: p.company_name,
       contact_name: p.contact_name,
@@ -787,9 +1044,16 @@ export default function FunilTab() {
       meeting_2_scheduled_at: p.meeting_2_scheduled_at || '',
       meeting_2_link: p.meeting_2_link || '',
       meeting_2_attended: p.meeting_2_attended ?? null,
+      cnpj: p.cnpj || '',
+      segment: p.segment || '',
+      city: p.city || '',
+      state: p.state || '',
+      website: p.website || '',
+      outbound_channel: p.outbound_channel || '',
+      opt_out_requested: !!p.opt_out_requested,
     });
     setShowModal(true);
-  };
+  }, []);
 
   const setField = <K extends keyof ProspectForm>(key: K, value: ProspectForm[K]) =>
     setFormData(prev => ({ ...prev, [key]: value }));
@@ -835,19 +1099,40 @@ export default function FunilTab() {
       if (formData.meeting_2_scheduled_at) payload.meeting_2_scheduled_at = formData.meeting_2_scheduled_at;
       if (formData.meeting_2_link) payload.meeting_2_link = formData.meeting_2_link;
       if (formData.meeting_2_attended !== null) payload.meeting_2_attended = formData.meeting_2_attended;
+      // Prospecção outbound — só o que mudou (o lead inbound intocado manda o mesmo payload de antes)
+      for (const key of OUTBOUND_TEXT_FIELDS) {
+        const value = formData[key].trim();
+        const original = editingProspect ? (editingProspect[key] || '') : '';
+        if (editingProspect ? value !== original : value !== '') payload[key] = value;
+      }
+      if (formData.opt_out_requested !== !!editingProspect?.opt_out_requested) {
+        payload.opt_out_requested = formData.opt_out_requested;
+      }
 
+      setFormErrors({});
       if (editingProspect) {
         await api.patch(`/sales/prospects/${editingProspect.id}/`, payload);
       } else {
         await api.post('/sales/prospects/', payload);
       }
       toast.success(editingProspect ? 'Prospect atualizado!' : 'Prospect criado!');
+      refreshFacetsIfOutbound();
       setShowModal(false);
       fetchProspects();
       fetchAllProspects();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao salvar prospect.';
       toast.error(msg);
+      // Erros dos campos outbound ficam também junto do campo (aria-describedby).
+      if (err instanceof ApiError && err.data && typeof err.data === 'object') {
+        const data = err.data as Record<string, unknown>;
+        const fieldErrors: OutboundFieldErrors = {};
+        for (const key of [...OUTBOUND_TEXT_FIELDS, 'opt_out_requested'] as const) {
+          const v = data[key];
+          if (v) fieldErrors[key] = Array.isArray(v) ? v.map(String).join(' ') : String(v);
+        }
+        setFormErrors(fieldErrors);
+      }
       console.error('[FunilTab] save error:', err);
     } finally {
       setSaving(false);
@@ -904,14 +1189,15 @@ export default function FunilTab() {
     setUpdatingStatus(prospect.id);
     try {
       await api.patch(`/sales/prospects/${prospect.id}/`, { status: newStatus });
-      toast.success(`Status atualizado para "${statusLabels[newStatus]}"`);
+      toast.success(`Status atualizado para "${statusLabelOf(newStatus, prospect.funnel)}"`);
       fetchProspects();
       fetchAllProspects();
-    } catch {
+    } catch (err) {
       // Rollback on failure
       setAllProspects(prev => prev.map(p => p.id === prospect.id ? { ...p, status: prevStatus } : p));
       setProspects(prev => prev.map(p => p.id === prospect.id ? { ...p, status: prevStatus } : p));
-      toast.error('Erro ao atualizar status.');
+      // A mensagem do backend explica o motivo (ex.: transição inválida, opt-out).
+      toast.error(err instanceof ApiError && err.message ? err.message : 'Erro ao atualizar status.');
     } finally {
       setUpdatingStatus(null);
     }
@@ -1066,6 +1352,7 @@ export default function FunilTab() {
     try {
       await api.delete(`/sales/prospects/${confirmDelete.id}/`);
       toast.success(`"${confirmDelete.company_name}" removido.`);
+      refreshFacetsIfOutbound();
       setConfirmDelete(null);
       fetchProspects();
       fetchAllProspects();
@@ -1119,9 +1406,68 @@ export default function FunilTab() {
     }
   };
 
+  // ─── Exportar CSV do discador (funil outbound) ───────────────────────────
+
+  const handleExportDiscador = async () => {
+    setExporting(true);
+    try {
+      const { blob, filename } = await api.download('/sales/prospects/discador-csv/', outboundFilterParams(outboundFilters));
+      const lines = (await blob.text()).split('\n').filter(l => l.trim() !== '');
+      const rows = Math.max(0, lines.length - 1); // menos o cabeçalho
+      if (rows === 0) {
+        toast.warning('Nenhum contato para o discador com esses filtros: só entram leads em etapas ativas, com telefone e sem opt-out.');
+        return;
+      }
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      // Sem o Content-Disposition (CORS não expõe), monta o mesmo padrão de nome.
+      const fallback = `discador-outbound-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.csv`;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename || fallback;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast.success(`CSV do discador baixado: ${plural(rows, 'contato', 'contatos')}.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) {
+        toast.error('Você não tem permissão para exportar contatos (LGPD). Fale com um administrador.');
+      } else if (err instanceof ApiError && err.status === 429) {
+        toast.error('Limite de exportações por hora atingido. Tente de novo mais tarde.');
+      } else if (err instanceof ApiError && err.status === 400) {
+        toast.error(`Filtro inválido para o CSV do discador: ${err.message}`);
+      } else {
+        toast.error('Não foi possível gerar o CSV do discador. Confira a conexão e tente de novo.');
+      }
+    } finally {
+      setExporting(false);
+    }
+  };
+
   // ─── Misc ─────────────────────────────────────────────────────────────────
 
   const totalPages = Math.ceil(total / PAGE_SIZE);
+  // Listas de status do modo atual (inbound: exatamente as de antes).
+  const statusOptions = isOutbound ? OUTBOUND_STATUS_OPTIONS : INBOUND_STATUS_OPTIONS;
+  const bulkStatusOptions = isOutbound ? OUTBOUND_BULK_OPTIONS : INBOUND_STATUS_OPTIONS;
+  // O formulário segue o funil do lead (edição) ou o funil aberto (novo lead).
+  const formIsOutbound = editingProspect ? editingProspect.funnel === 'outbound' : isOutbound;
+  const withCurrentOption = (opts: [string, string][], current: string): [string, string][] =>
+    current && !opts.some(([v]) => v === current) ? [...opts, [current, statusLabelOf(current)]] : opts;
+  const formStatusOptions = formIsOutbound
+    ? withCurrentOption(OUTBOUND_STATUS_OPTIONS, formData.status)
+    : INBOUND_STATUS_OPTIONS;
+  const formSourceOptions = formIsOutbound
+    ? (OUTBOUND_SOURCE_OPTIONS.some(o => o.value === formData.source)
+        ? OUTBOUND_SOURCE_OPTIONS
+        : [...OUTBOUND_SOURCE_OPTIONS, { value: formData.source, label: sourceLabelOf(formData.source) }])
+    : sourceOptions;
+  const segmentSuggestions = Array.from(new Set([
+    ...SEGMENT_SUGGESTIONS, ...(facets?.segments.map(s => s.value) ?? []),
+  ]));
+  const optOutLocked = !!editingProspect?.opt_out_requested && role != null && !canRemoveOptOut;
   const labelInput = 'block text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-1.5';
 
   const qualScoreBadgeColor = (score: number) => {
@@ -1130,13 +1476,138 @@ export default function FunilTab() {
     return 'bg-red-100 text-red-700';
   };
 
+  // Seção "Prospecção outbound" do formulário (aberta no lead outbound).
+  const fieldErr = (key: keyof OutboundFieldErrors, id: string) =>
+    formErrors[key] ? <p id={id} role="alert" className="text-xs text-red-700 dark:text-red-300 mt-1">{formErrors[key]}</p> : null;
+  const outboundFormSection = (
+    <Section title="Prospecção outbound" color="sky" defaultOpen={formIsOutbound}>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label htmlFor="pf-cnpj" className={labelInput}>CNPJ</label>
+          <input id="pf-cnpj" type="text" inputMode="text" autoCapitalize="characters" autoComplete="off"
+            value={formData.cnpj}
+            onChange={(e) => setField('cnpj', maskCnpj(e.target.value))}
+            aria-invalid={!!formErrors.cnpj}
+            aria-describedby={formErrors.cnpj ? 'pf-cnpj-hint pf-cnpj-err' : 'pf-cnpj-hint'}
+            className={`input-field tabular-nums ${isDemoMode ? 'sensitive-blur' : ''}`} />
+          <p id="pf-cnpj-hint" className="text-[11px] text-gray-500 dark:text-gray-400 mt-1">Ex.: 05.549.093/0001-80. Aceita o CNPJ com letras.</p>
+          {fieldErr('cnpj', 'pf-cnpj-err')}
+        </div>
+        <div>
+          <label htmlFor="pf-segment" className={labelInput}>Segmento</label>
+          <input id="pf-segment" type="text" list="pf-segment-list" value={formData.segment}
+            onChange={(e) => setField('segment', e.target.value)}
+            aria-invalid={!!formErrors.segment}
+            aria-describedby={formErrors.segment ? 'pf-segment-err' : undefined}
+            className="input-field" />
+          <datalist id="pf-segment-list">
+            {segmentSuggestions.map(seg => <option key={seg} value={seg} />)}
+          </datalist>
+          {fieldErr('segment', 'pf-segment-err')}
+        </div>
+      </div>
+      <div className="grid grid-cols-[minmax(0,1fr)_6rem] gap-3">
+        <div>
+          <label htmlFor="pf-city" className={labelInput}>Cidade</label>
+          <input id="pf-city" type="text" value={formData.city}
+            onChange={(e) => setField('city', e.target.value)}
+            aria-invalid={!!formErrors.city}
+            aria-describedby={formErrors.city ? 'pf-city-err' : undefined}
+            className="input-field" />
+          {fieldErr('city', 'pf-city-err')}
+        </div>
+        <div>
+          <label htmlFor="pf-state" className={labelInput}>UF</label>
+          <select id="pf-state" value={formData.state}
+            onChange={(e) => setField('state', e.target.value)}
+            aria-invalid={!!formErrors.state}
+            aria-describedby={formErrors.state ? 'pf-state-err' : undefined}
+            className="input-field bg-white dark:bg-gray-800">
+            <option value="">—</option>
+            {BRAZIL_STATES.map(uf => <option key={uf} value={uf}>{uf}</option>)}
+          </select>
+          {fieldErr('state', 'pf-state-err')}
+        </div>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label htmlFor="pf-channel" className={labelInput}>Canal do dia</label>
+          <select id="pf-channel" value={formData.outbound_channel}
+            onChange={(e) => setField('outbound_channel', e.target.value)}
+            aria-invalid={!!formErrors.outbound_channel}
+            aria-describedby={formErrors.outbound_channel ? 'pf-channel-err' : undefined}
+            className="input-field bg-white dark:bg-gray-800">
+            <option value="">Não definido</option>
+            {OUTBOUND_CHANNEL_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+          {fieldErr('outbound_channel', 'pf-channel-err')}
+        </div>
+        <div>
+          <label htmlFor="pf-website" className={labelInput}>Site</label>
+          <input id="pf-website" type="text" inputMode="url" autoComplete="off" value={formData.website}
+            onChange={(e) => setField('website', e.target.value)}
+            aria-invalid={!!formErrors.website}
+            aria-describedby={formErrors.website ? 'pf-website-hint pf-website-err' : 'pf-website-hint'}
+            className="input-field" />
+          <p id="pf-website-hint" className="text-[11px] text-gray-500 dark:text-gray-400 mt-1">Ex.: empresa.com.br</p>
+          {fieldErr('website', 'pf-website-err')}
+        </div>
+      </div>
+      <div>
+        <label className={`flex items-start gap-2 ${optOutLocked ? 'cursor-not-allowed' : 'cursor-pointer'}`}>
+          <input type="checkbox" checked={formData.opt_out_requested}
+            onChange={(e) => setField('opt_out_requested', e.target.checked)}
+            disabled={optOutLocked}
+            aria-describedby={formErrors.opt_out_requested ? 'pf-optout-hint pf-optout-err' : 'pf-optout-hint'}
+            className="mt-0.5 w-4 h-4 rounded text-accent-gold focus:ring-accent-gold/30 disabled:opacity-60" />
+          <span className="text-sm text-gray-800 dark:text-gray-100">Pediu para não ser contatado (opt-out)</span>
+        </label>
+        <p id="pf-optout-hint" className="text-[11px] text-gray-500 dark:text-gray-400 mt-1 ml-6">
+          {formData.opt_out_requested
+            ? (editingProspect?.opt_out_requested && editingProspect.opt_out_at
+                ? `Registrado em ${formatDateBR(editingProspect.opt_out_at)}. `
+                : 'A data é registrada ao salvar. ')
+            : ''}
+          Com opt-out, o lead sai do CSV do discador e a importação não o atualiza.
+          {optOutLocked && ' Só administradores e gerentes podem retirar o opt-out.'}
+        </p>
+        {fieldErr('opt_out_requested', 'pf-optout-err')}
+      </div>
+    </Section>
+  );
+
   // ─── Render ───────────────────────────────────────────────────────────────
 
   return (
     <div>
       {/* Funil header */}
-      <div className="flex items-center justify-between mb-6">
-        <div />
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+        {/* Seletor de funil */}
+        <div
+          role="group"
+          aria-label="Funil exibido"
+          className="flex gap-1 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-1 shadow-card"
+        >
+          {([
+            ['inbound', 'Funil Comercial (Inbound)', 'Inbound'],
+            ['outbound', 'Prospecção Outbound', 'Outbound'],
+          ] as const).map(([value, label, short]) => (
+            <button
+              key={value}
+              type="button"
+              onClick={() => switchFunnel(value)}
+              aria-pressed={funnel === value}
+              className={`px-3 py-2 rounded-lg text-sm font-medium whitespace-nowrap transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-gold/50 ${
+                funnel === value
+                  ? 'bg-accent-gold text-white shadow-sm'
+                  : 'text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-gray-50 dark:hover:bg-gray-700/50'
+              }`}
+            >
+              <span className="sm:hidden">{short}</span>
+              <span className="hidden sm:inline">{label}</span>
+            </button>
+          ))}
+        </div>
         <div className="flex items-center gap-3">
           {/* View toggle */}
           <div className="flex gap-1 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-1 shadow-card">
@@ -1161,18 +1632,39 @@ export default function FunilTab() {
         </div>
       </div>
 
+      {/* ─── Filtros rápidos do outbound ──────────────────────────────────── */}
+      {isOutbound && (
+        <OutboundFilterBar
+          filters={outboundFilters}
+          onChange={changeOutboundFilters}
+          facets={facets}
+          facetsState={facetsState}
+          onRetryFacets={fetchFacets}
+          resultCount={allLoadState === 'error' || (allLoadState === 'loading' && allProspects.length === 0) ? null : allCount}
+          canExport={canExportDiscador}
+          exporting={exporting}
+          onExport={handleExportDiscador}
+        />
+      )}
+
       {/* ─── KPI Cards ─────────────────────────────────────────────────────── */}
       {(() => {
-        const kpiTotal = kpiLeads + kpiAgendados + kpiEmAndamento + kpiWonCount;
-        const kpiCards = [
+        const kpiCards: { label: string; value: number; icon: React.ElementType; bg: string; color: string; barColor: string; extra?: React.ReactNode }[] = isOutbound ? [
+          { label: 'Na base', value: kpiOutBase, icon: UserPlus, bg: 'bg-slate-100 dark:bg-slate-700/50', color: 'text-slate-600 dark:text-slate-300', barColor: 'bg-slate-500' },
+          { label: 'Em prospecção', value: kpiOutProspecting, icon: Target, bg: 'bg-sky-50 dark:bg-sky-900/30', color: 'text-sky-600 dark:text-sky-300', barColor: 'bg-sky-500' },
+          { label: 'Reuniões', value: kpiOutMeetings, icon: Calendar, bg: 'bg-indigo-50 dark:bg-indigo-900/30', color: 'text-indigo-600 dark:text-indigo-300', barColor: 'bg-indigo-500' },
+          { label: 'Ganhos', value: kpiOutWon, icon: TrendingUp, bg: 'bg-green-50 dark:bg-green-900/30', color: 'text-green-600 dark:text-green-300', barColor: 'bg-green-500' },
+        ] : [
           { label: 'Leads', value: kpiLeads, icon: UserPlus, bg: 'bg-blue-50', color: 'text-blue-600', barColor: 'bg-blue-500' },
           { label: 'Agendados', value: kpiAgendados, icon: Calendar, bg: 'bg-purple-50', color: 'text-purple-600', barColor: 'bg-purple-500' },
           { label: 'Em Andamento', value: kpiEmAndamento, icon: CheckCircle, bg: 'bg-indigo-50', color: 'text-indigo-600', barColor: 'bg-indigo-500' },
           { label: 'Fechados', value: kpiWonCount, icon: TrendingUp, bg: 'bg-green-50', color: 'text-green-600', barColor: 'bg-green-500', extra: kpiWonValue > 0 ? <Sensitive>{formatCurrency(kpiWonValue)}</Sensitive> : undefined },
         ];
+        const kpiTotal = kpiCards.reduce((acc, k) => acc + k.value, 0);
+        const kpiLoading = isOutbound ? allLoadState === 'loading' && allProspects.length === 0 : loading;
         return (
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
-            {loading ? (
+            {kpiLoading ? (
               Array.from({ length: 4 }).map((_, i) => <CardSkeleton key={i} />)
             ) : (
               kpiCards.map(({ label, value, icon: Icon, bg, color, barColor, extra }) => (
@@ -1248,7 +1740,7 @@ export default function FunilTab() {
                   className="text-xs px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 focus:ring-1 focus:ring-accent-gold/30"
                 >
                   <option value="">Todos os status</option>
-                  {Object.entries(statusLabels).map(([val, label]) => (
+                  {statusOptions.map(([val, label]) => (
                     <option key={val} value={val}>{label}</option>
                   ))}
                 </select>
@@ -1283,7 +1775,7 @@ export default function FunilTab() {
                   defaultValue=""
                 >
                   <option value="" disabled>Mover para...</option>
-                  {Object.entries(statusLabels).map(([val, label]) => (
+                  {bulkStatusOptions.map(([val, label]) => (
                     <option key={val} value={val}>{label}</option>
                   ))}
                 </select>
@@ -1315,8 +1807,16 @@ export default function FunilTab() {
                   <div key={prospect.id} className="p-4 hover:bg-gray-50 dark:hover:bg-gray-700/50/60 transition-colors">
                     <div className="flex items-start justify-between mb-1">
                       <div>
-                        <p className="font-semibold text-gray-900 dark:text-gray-100 text-sm"><Sensitive>{prospect.company_name}</Sensitive></p>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <p className="font-semibold text-gray-900 dark:text-gray-100 text-sm"><Sensitive>{prospect.company_name}</Sensitive></p>
+                          {(prospect.opt_out_requested || prospect.status === 'opt_out') && (
+                              <Badge variant="error">Opt-out<span className="sr-only">: não contatar</span></Badge>
+                          )}
+                        </div>
                         <p className="text-xs text-gray-400 dark:text-gray-500"><Sensitive>{prospect.contact_name}</Sensitive> · <Sensitive>{prospect.contact_email}</Sensitive></p>
+                        {prospect.funnel === 'outbound' && (prospect.segment || prospect.city) && (
+                          <p className="text-xs text-gray-500 dark:text-gray-400">{[prospect.segment, cityUf(prospect.city, prospect.state)].filter(Boolean).join(' · ')}</p>
+                        )}
                       </div>
                       {prospect.temperature && (
                         <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${temperatureColors[prospect.temperature] || ''}`}>
@@ -1326,7 +1826,7 @@ export default function FunilTab() {
                     </div>
                     <div className="flex items-center gap-2 mt-2 flex-wrap">
                       <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${statusColors[prospect.status] || 'bg-gray-100 dark:bg-gray-700'}`}>
-                        {statusLabels[prospect.status]}
+                        {statusLabelOf(prospect.status, prospect.funnel)}
                       </span>
                       <span className="text-xs font-semibold text-accent-gold tabular-nums"><Sensitive>{formatCurrency(prospect.estimated_value)}</Sensitive></span>
                       {prospect.days_since_created > 0 && (
@@ -1334,6 +1834,9 @@ export default function FunilTab() {
                       )}
                     </div>
                     <div className="flex items-center gap-1 mt-2 justify-end">
+                      {prospect.funnel === 'outbound' && (
+                        <button onClick={() => setEnrichmentProspect(prospect)} className="p-1.5 text-gray-400 hover:text-accent-gold rounded-lg" aria-label={`Ver ficha de ${prospect.company_name}`}><Contact className="w-4 h-4" /></button>
+                      )}
                       <button onClick={() => setChatProspect(prospect)} className="p-1.5 text-gray-300 hover:text-green-500 rounded-lg" aria-label="Mensagens"><MessageSquare className="w-4 h-4" /></button>
                       <button onClick={() => openEditModal(prospect)} className="p-1.5 text-gray-300 hover:text-accent-gold rounded-lg" aria-label="Editar"><Edit className="w-4 h-4" /></button>
                       <button onClick={() => setConfirmDelete(prospect)} className="p-1.5 text-gray-300 hover:text-red-500 rounded-lg" aria-label="Excluir"><Trash2 className="w-4 h-4" /></button>
@@ -1389,7 +1892,15 @@ export default function FunilTab() {
                         </td>
                         {/* Empresa + qualif badges */}
                         <td className="px-4 py-3">
-                          <p className="font-semibold text-gray-900 dark:text-gray-100 text-sm"><Sensitive>{prospect.company_name}</Sensitive></p>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="font-semibold text-gray-900 dark:text-gray-100 text-sm"><Sensitive>{prospect.company_name}</Sensitive></p>
+                            {(prospect.opt_out_requested || prospect.status === 'opt_out') && (
+                              <Badge variant="error">Opt-out<span className="sr-only">: não contatar</span></Badge>
+                            )}
+                          </div>
+                          {prospect.funnel === 'outbound' && (prospect.segment || prospect.city) && (
+                            <p className="text-xs text-gray-500 dark:text-gray-400">{[prospect.segment, cityUf(prospect.city, prospect.state)].filter(Boolean).join(' · ')}</p>
+                          )}
                           <div className="flex items-center gap-1 mt-1 flex-wrap">
                             {prospect.qualification_level && (
                               <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-100">
@@ -1414,7 +1925,7 @@ export default function FunilTab() {
                           <p className="text-xs text-gray-400 dark:text-gray-500"><Sensitive>{prospect.contact_email}</Sensitive></p>
                         </td>
                         <td className="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 capitalize">
-                          {sourceOptions.find(s => s.value === prospect.source)?.label ?? prospect.source}
+                          {sourceLabelOf(prospect.source)}
                         </td>
                         <td className="px-4 py-3 text-sm font-semibold text-gray-900 dark:text-gray-100 tabular-nums">
                           <Sensitive>{formatCurrency(prospect.estimated_value)}</Sensitive>
@@ -1429,13 +1940,13 @@ export default function FunilTab() {
                                 <span className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                               ) : (
                                 <>
-                                  {statusLabels[prospect.status]}
+                                  {statusLabelOf(prospect.status, prospect.funnel)}
                                   <ChevronDown className="w-3 h-3 opacity-50" />
                                 </>
                               )}
                             </button>
                             <div className="absolute left-0 top-full mt-1 bg-white dark:bg-gray-800 rounded-xl shadow-lg border border-gray-100 dark:border-gray-700 py-1 z-20 min-w-[160px] opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-150">
-                              {Object.entries(statusLabels).map(([val, label]) => (
+                              {statusOptions.map(([val, label]) => (
                                 <button
                                   key={val}
                                   onClick={() => handleStatusChange(prospect, val)}
@@ -1454,6 +1965,15 @@ export default function FunilTab() {
                         </td>
                         <td className="px-4 py-3 text-right" onClick={e => e.stopPropagation()}>
                           <div className="flex items-center justify-end gap-1">
+                            {prospect.funnel === 'outbound' && (
+                              <button
+                                onClick={() => setEnrichmentProspect(prospect)}
+                                className="p-1.5 text-gray-400 hover:text-accent-gold transition-colors rounded-lg hover:bg-accent-gold/5"
+                                aria-label={`Ver ficha de ${prospect.company_name}`}
+                              >
+                                <Contact className="w-4 h-4" />
+                              </button>
+                            )}
                             <button
                               onClick={() => setChatProspect(prospect)}
                               className="p-1.5 text-gray-300 hover:text-green-500 transition-colors rounded-lg hover:bg-green-50 dark:hover:bg-green-900/20"
@@ -1498,6 +2018,25 @@ export default function FunilTab() {
       {/* ─── Pipeline View ─────────────────────────────────────────────────── */}
       {viewMode === 'pipeline' && (
         <DndContext sensors={sensors} collisionDetection={rectIntersection} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
+        {isOutbound ? (
+          <OutboundPipeline
+            prospects={allProspects}
+            serverCounts={pipelineCounts}
+            totalCount={allCount}
+            loadState={allLoadState}
+            onRetry={fetchAllProspects}
+            isFirstUse={facetsState === 'ready' && facets?.total === 0}
+            hasFilters={hasOutboundFilters(outboundFilters)}
+            onClearFilters={() => changeOutboundFilters(EMPTY_OUTBOUND_FILTERS)}
+            otherStatusLabel={statusLabelOf}
+            onOpen={setViewingProspect}
+            onOpenCard={setEnrichmentProspect}
+            onChat={setChatProspect}
+            onEdit={openEditModal}
+            onDelete={setConfirmDelete}
+            onNew={openNewModal}
+          />
+        ) : (
         <div className="overflow-x-auto pb-4 kanban-scroll" style={{ transform: 'rotateX(180deg)' }}>
           {/* Estilos do scrollbar movidos para globals.css (.kanban-scroll)
               para compatibilidade com CSP nonce-based (sem unsafe-inline). */}
@@ -1689,13 +2228,20 @@ export default function FunilTab() {
             })()}
           </div>
         </div>
+        )}
         {/* Drag overlay — ghost card while dragging */}
         <DragOverlay>
           {draggedProspect && (
             <div className="card p-3 w-60 shadow-xl ring-2 ring-accent-gold/20 rotate-2 opacity-90">
               <p className="text-sm font-semibold text-gray-900 dark:text-gray-100"><Sensitive>{draggedProspect.company_name}</Sensitive></p>
-              <p className="text-xs text-gray-400 dark:text-gray-500"><Sensitive>{draggedProspect.contact_name}</Sensitive></p>
-              <p className="text-xs font-bold text-accent-gold mt-1"><Sensitive>{formatCurrency(draggedProspect.estimated_value)}</Sensitive></p>
+              {draggedProspect.funnel === 'outbound' ? (
+                <p className="text-xs text-gray-500 dark:text-gray-400">{[draggedProspect.segment, cityUf(draggedProspect.city, draggedProspect.state)].filter(Boolean).join(' · ')}</p>
+              ) : (
+                <>
+                  <p className="text-xs text-gray-400 dark:text-gray-500"><Sensitive>{draggedProspect.contact_name}</Sensitive></p>
+                  <p className="text-xs font-bold text-accent-gold mt-1"><Sensitive>{formatCurrency(draggedProspect.estimated_value)}</Sensitive></p>
+                </>
+              )}
             </div>
           )}
         </DragOverlay>
@@ -1710,7 +2256,7 @@ export default function FunilTab() {
             {/* Modal header */}
             <div className="flex items-center justify-between mb-6">
               <h2 className="text-lg font-bold text-gray-900 dark:text-gray-100">
-                {editingProspect ? 'Editar Prospect' : 'Novo Prospect'}
+                {editingProspect ? 'Editar Prospect' : formIsOutbound ? 'Novo Prospect Outbound' : 'Novo Prospect'}
               </h2>
               <button
                 onClick={() => setShowModal(false)}
@@ -1768,7 +2314,7 @@ export default function FunilTab() {
                     <select value={formData.source}
                       onChange={(e) => setField('source', e.target.value)}
                       className="input-field bg-white dark:bg-gray-800">
-                      {sourceOptions.map(o => (
+                      {formSourceOptions.map(o => (
                         <option key={o.value} value={o.value}>{o.label}</option>
                       ))}
                     </select>
@@ -1778,13 +2324,16 @@ export default function FunilTab() {
                     <select value={formData.status}
                       onChange={(e) => setField('status', e.target.value)}
                       className="input-field bg-white dark:bg-gray-800">
-                      {Object.entries(statusLabels).map(([val, label]) => (
+                      {formStatusOptions.map(([val, label]) => (
                         <option key={val} value={val}>{label}</option>
                       ))}
                     </select>
                   </div>
                 </div>
               </Section>
+
+              {/* Prospecção outbound: logo após a Seção 1 no lead outbound */}
+              {formIsOutbound && outboundFormSection}
 
               {/* ══════════ SEÇÃO 2 — QUALIFICAÇÃO ══════════ */}
               <Section title="Seção 2 — Qualificação" color="purple">
@@ -1882,6 +2431,9 @@ export default function FunilTab() {
                   </div>
                 </div>
               </Section>
+
+              {/* Prospecção outbound: recolhida, no fim, no lead inbound */}
+              {!formIsOutbound && outboundFormSection}
 
               {/* ══════════ SEÇÃO 4 — NOTAS DO CLOSER ══════════ */}
               {editingProspect && (
@@ -2058,7 +2610,7 @@ export default function FunilTab() {
               {/* Status + temperatura + valor */}
               <div className="flex items-center gap-2 flex-wrap">
                 <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${statusColors[viewingProspect.status] || 'bg-gray-100 text-gray-700'}`}>
-                  {statusLabels[viewingProspect.status]}
+                  {statusLabelOf(viewingProspect.status, viewingProspect.funnel)}
                 </span>
                 {viewingProspect.temperature && (
                   <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${temperatureColors[viewingProspect.temperature] || ''}`}>
@@ -2087,6 +2639,41 @@ export default function FunilTab() {
                 'won', 'em_producao', 'production'].includes(viewingProspect.status) && (
                 <section>
                   <OnboardingLinkSection prospectId={viewingProspect.id} />
+                </section>
+              )}
+
+              {/* Ficha outbound — resumo com os campos de topo (a ficha completa busca o detalhe) */}
+              {viewingProspect.funnel === 'outbound' && (
+                <section aria-labelledby="drawer-outbound-title">
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                    <h3 id="drawer-outbound-title" className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">Ficha outbound</h3>
+                    <button
+                      type="button"
+                      onClick={() => setEnrichmentProspect(viewingProspect)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-accent-gold-dark dark:text-accent-gold-light border border-accent-gold/30 hover:bg-accent-gold/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-gold/50"
+                    >
+                      <Contact className="w-3.5 h-3.5" aria-hidden="true" /> Ver ficha completa
+                    </button>
+                  </div>
+                  <dl className="grid grid-cols-[6.5rem_minmax(0,1fr)] gap-x-2 gap-y-2 text-sm">
+                    {([
+                      ['CNPJ', viewingProspect.cnpj ? <Sensitive key="c">{viewingProspect.cnpj}</Sensitive> : ''],
+                      ['Segmento', viewingProspect.segment],
+                      ['Cidade', [viewingProspect.city, viewingProspect.state].filter(Boolean).join(', ')],
+                      ['Canal do dia', channelLabel(viewingProspect.outbound_channel)],
+                      ['Opt-out', viewingProspect.opt_out_requested
+                        ? `Sim${viewingProspect.opt_out_at ? `, em ${formatDateBR(viewingProspect.opt_out_at)}` : ''}`
+                        : 'Não'],
+                      ['Coletado em', formatDateBR(viewingProspect.enriched_at)],
+                    ] as [string, React.ReactNode][]).map(([label, value]) => (
+                      <div key={label} className="contents">
+                        <dt className="text-gray-500 dark:text-gray-400">{label}</dt>
+                        <dd className={`min-w-0 break-words ${label === 'Opt-out' && viewingProspect.opt_out_requested ? 'font-semibold text-red-700 dark:text-red-300' : 'font-medium text-gray-900 dark:text-gray-100'}`}>
+                          {value || <span className="italic font-normal text-gray-500 dark:text-gray-400">não encontrado</span>}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
                 </section>
               )}
 
@@ -2132,7 +2719,7 @@ export default function FunilTab() {
                   {viewingProspect.contact_phone && (
                     <div className="flex items-center gap-2 text-sm">
                       <span className="text-gray-400 dark:text-gray-500 w-20 shrink-0">WhatsApp</span>
-                      <span className="font-medium text-gray-900 dark:text-gray-100"><Sensitive>{viewingProspect.contact_phone}</Sensitive></span>
+                      <span className="font-medium text-gray-900 dark:text-gray-100"><Sensitive>{phoneOf(viewingProspect)}</Sensitive></span>
                     </div>
                   )}
                   <div className="flex items-center gap-2 text-sm">
@@ -2141,7 +2728,7 @@ export default function FunilTab() {
                   </div>
                   <div className="flex items-center gap-2 text-sm">
                     <span className="text-gray-400 dark:text-gray-500 w-20 shrink-0">Canal</span>
-                    <span className="font-medium text-gray-900 dark:text-gray-100">{sourceOptions.find(s => s.value === viewingProspect.source)?.label || viewingProspect.source}</span>
+                    <span className="font-medium text-gray-900 dark:text-gray-100">{sourceLabelOf(viewingProspect.source)}</span>
                   </div>
                   <div className="flex items-center gap-2 text-sm">
                     <span className="text-gray-400 dark:text-gray-500 w-20 shrink-0">No funil há</span>
@@ -2762,7 +3349,7 @@ export default function FunilTab() {
                 <div><span className="text-gray-500 dark:text-gray-400">Empresa:</span> <span className="text-gray-900 dark:text-gray-100 font-medium"><Sensitive>{wonModalProspect.company_name}</Sensitive></span></div>
                 <div><span className="text-gray-500 dark:text-gray-400">Contato:</span> <span className="text-gray-900 dark:text-gray-100"><Sensitive>{wonModalProspect.contact_name}</Sensitive></span></div>
                 <div><span className="text-gray-500 dark:text-gray-400">Email:</span> <span className="text-gray-900 dark:text-gray-100"><Sensitive>{wonModalProspect.contact_email}</Sensitive></span></div>
-                <div><span className="text-gray-500 dark:text-gray-400">Telefone:</span> <span className="text-gray-900 dark:text-gray-100"><Sensitive>{wonModalProspect.contact_phone}</Sensitive></span></div>
+                <div><span className="text-gray-500 dark:text-gray-400">Telefone:</span> <span className="text-gray-900 dark:text-gray-100"><Sensitive>{phoneOf(wonModalProspect)}</Sensitive></span></div>
               </div>
             </div>
 
@@ -2954,6 +3541,15 @@ export default function FunilTab() {
           </div>
           </FocusTrap>
         </div>
+      )}
+
+      {/* ─── Ficha outbound completa (por cima do drawer) ───────────────── */}
+      {enrichmentProspect && (
+        <ProspectEnrichmentCard
+          key={enrichmentProspect.id}
+          prospect={enrichmentProspect}
+          onClose={() => setEnrichmentProspect(null)}
+        />
       )}
 
       {/* ─── Chat Modal ─────────────────────────────────────────────────── */}

@@ -100,6 +100,9 @@ class Prospect(models.Model):
         ('cold_outreach', 'Cold Outreach'),
         ('quiz', 'Quiz / Formulário'),
         ('other', 'Outro'),
+        # ── Prospecção Fria Outbound (Fase 1) — aditivo ──────────────────────
+        ('receita_federal', 'Receita Federal'),
+        ('linkedin_outbound', 'LinkedIn Outbound'),
     ]
 
     STATUS_CHOICES = [
@@ -128,6 +131,14 @@ class Prospect(models.Model):
         ('no_show',         'Não Compareceu'),         # lead não apareceu na reunião
         ('follow_up',       'Em Follow-up'),           # sequência de reativação
         ('opt_out',         'Opt-out'),                # lead pediu para não ser mais contatado (terminal; espelha o status do n8n)
+        # ── Prospecção Fria Outbound (Fase 1) — etapas próprias, aditivas ────
+        # (26 caracteres no maior: status.max_length foi de 20 para 30)
+        ('outbound_base',              'Base'),
+        ('outbound_prospecting',       'Em Prospecção'),
+        ('outbound_in_conversation',   'Em Conversa'),
+        ('outbound_pre_qualified',     'Pré-qualificado'),
+        ('outbound_meeting_scheduled', 'Reunião Agendada'),
+        ('outbound_meeting_confirmed', 'Reunião Confirmada'),
         # ── Legados (deprecados na v32; permanecem para registros antigos) ───
         ('meeting_done',    'Reunião Realizada'),      # legado: substituído por meeting_1_done
         ('production',      'Em Produção'),            # legado: cliente pagou, projeto em execução
@@ -139,6 +150,23 @@ class Prospect(models.Model):
     # Status deprecados na v32 — permanecem no enum para registros antigos em
     # produção, mas somem do funil novo (a UI agrupa numa coluna "Legados").
     LEGACY_STATUSES = ['meeting_done', 'production', 'concluded', 'not_closed', 'lost']
+
+    # ── Prospecção Fria Outbound (Fase 1) ────────────────────────────────────
+    # Pertencimento ao funil outbound (decisão D1): origem outbound OU status
+    # outbound. 'cold_outreach' (origem antiga) continua no funil inbound.
+    OUTBOUND_STATUSES = (
+        'outbound_base', 'outbound_prospecting', 'outbound_in_conversation',
+        'outbound_pre_qualified', 'outbound_meeting_scheduled',
+        'outbound_meeting_confirmed',
+    )
+    OUTBOUND_SOURCES = ('receita_federal', 'linkedin_outbound')
+    OUTBOUND_CHANNEL_CHOICES = (
+        ('email', 'E-mail'),
+        ('whatsapp', 'WhatsApp'),
+        ('phone', 'Telefone'),
+        ('social_selling', 'Social Selling'),
+        ('multi', 'Multicanal'),
+    )
 
     FOLLOW_UP_REASON_CHOICES = [
         ('nao_agendou',     'Não Agendou'),        # qualificado mas não agendou reunião
@@ -197,7 +225,7 @@ class Prospect(models.Model):
     contact_email = models.EmailField(blank=True, default='')
     contact_phone = models.CharField(max_length=20, blank=True)
     source = models.CharField(max_length=20, choices=SOURCE_CHOICES, default='website')
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='new')
+    status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='new')
     service_interest = models.JSONField(
         default=list, blank=True,
         help_text='Lista de serviços de interesse do lead'
@@ -326,12 +354,147 @@ class Prospect(models.Model):
     # faturas.
     receivables_generated_at = models.DateTimeField(null=True, blank=True)
 
+    # ── Prospecção Fria Outbound (Fase 1) ────────────────────────────────────
+    # CNPJ no formato canônico XX.XXX.XXX/XXXX-XX (aceita o alfanumérico de
+    # 2026). Único quando preenchido (constraint parcial abaixo).
+    cnpj = models.CharField(max_length=18, blank=True, default='', db_index=True)
+    segment = models.CharField(max_length=100, blank=True, default='', db_index=True)
+    city = models.CharField(max_length=100, blank=True, default='', db_index=True)
+    state = models.CharField(max_length=2, blank=True, default='')
+    website = models.URLField(max_length=300, blank=True, default='')
+    outbound_channel = models.CharField(
+        max_length=20, choices=OUTBOUND_CHANNEL_CHOICES, blank=True, default='',
+    )
+    last_contact_at = models.DateTimeField(null=True, blank=True)
+    opt_out_requested = models.BooleanField(default=False)
+    opt_out_at = models.DateTimeField(null=True, blank=True)
+    enriched_at = models.DateTimeField(
+        null=True, blank=True, help_text='Data da coleta/enriquecimento dos dados',
+    )
+    enrichment_data = models.JSONField(default=dict, blank=True)
+
     class Meta:
         db_table = 'prospects'
         ordering = ['-created_at']
+        constraints = (
+            # Mesmo padrão de Customer.uniq_customer_email_not_blank: único só
+            # quando preenchido ('' pode repetir).
+            models.UniqueConstraint(
+                fields=['cnpj'],
+                condition=models.Q(cnpj__gt=''),
+                name='uniq_prospect_cnpj_not_blank',
+            ),
+        )
 
     def __str__(self):
         return f"{self.company_name} - {self.get_status_display()}"
+
+    @classmethod
+    def outbound_q(cls):
+        """Q do pertencimento ao funil outbound (D1). Inbound = ~outbound_q()."""
+        return models.Q(source__in=cls.OUTBOUND_SOURCES) | models.Q(status__in=cls.OUTBOUND_STATUSES)
+
+    @property
+    def is_outbound(self):
+        return self.source in self.OUTBOUND_SOURCES or self.status in self.OUTBOUND_STATUSES
+
+    def save(self, *args, **kwargs):
+        """Normaliza o CNPJ e sincroniza o opt-out antes de gravar.
+
+        - CNPJ com 14 caracteres válidos no formato vira XX.XXX.XXX/XXXX-XX
+          (valor malformado fica como está: quem valida é o serializer).
+        - status 'opt_out' ⇒ opt_out_requested; flag sem data ⇒ data = agora;
+          flag desmarcada ⇒ data limpa.
+        Com update_fields, os campos mexidos aqui entram na lista (o n8n grava
+        o status com update_fields).
+        """
+        from .outbound import canonical_cnpj  # import tardio: outbound importa models
+
+        touched = set()
+        if self.cnpj:
+            canon = canonical_cnpj(self.cnpj)
+            if canon and canon != self.cnpj:
+                self.cnpj = canon
+                touched.add('cnpj')
+        if self.status == 'opt_out' and not self.opt_out_requested:
+            self.opt_out_requested = True
+            touched.add('opt_out_requested')
+        if self.opt_out_requested and self.opt_out_at is None:
+            self.opt_out_at = timezone.now()
+            touched.add('opt_out_at')
+        elif not self.opt_out_requested and self.opt_out_at is not None:
+            self.opt_out_at = None
+            touched.add('opt_out_at')
+
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and touched:
+            kwargs['update_fields'] = set(update_fields) | touched
+        adding = self._state.adding
+        super().save(*args, **kwargs)
+
+        # Lista de supressão (sobrevive a DELETE/anonimização): com opt-out,
+        # grava os hashes dos identificadores; ao retirar, apaga só as linhas
+        # deste prospect.
+        from .outbound import sync_opt_out_suppression
+        sync_opt_out_suppression(self, adding=adding, was_opted_out=getattr(self, '_loaded_opt_out', None))
+        self._loaded_opt_out = self.opt_out_requested
+
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        if 'opt_out_requested' in instance.__dict__:
+            instance._loaded_opt_out = instance.opt_out_requested
+        return instance
+
+    def refresh_from_db(self, *args, **kwargs):
+        super().refresh_from_db(*args, **kwargs)
+        if 'opt_out_requested' in self.__dict__:
+            self._loaded_opt_out = self.opt_out_requested
+
+
+class ProspectOptOutSuppression(models.Model):
+    """Lista de supressão do opt-out (LGPD), independente do prospect.
+
+    Guarda só o SHA-256 de "<kind>:<valor normalizado>" (CNPJ canônico, e-mail
+    minúsculo, telefone nacional), sem segredo: estável mesmo se a SECRET_KEY
+    girar (minimização, como nas listas de supressão de e-mail). prospect_id
+    SEM FK: a linha sobrevive ao DELETE do prospect. prospect_id nulo = linha
+    do próprio cliente anonimizado (documento/e-mail/telefone do Customer).
+    """
+    KIND_CHOICES = (('cnpj', 'CNPJ'), ('email', 'E-mail'), ('phone', 'Telefone'))
+    ORIGIN_CHOICES = (
+        ('opt_out', 'Opt-out'),
+        ('backfill', 'Backfill'),
+        ('anonymize', 'Anonimização'),
+    )
+
+    kind = models.CharField(max_length=10, choices=KIND_CHOICES)
+    value_hash = models.CharField(max_length=64)
+    prospect_id = models.IntegerField(null=True, blank=True, db_index=True)
+    origin = models.CharField(max_length=20, choices=ORIGIN_CHOICES)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'prospect_opt_out_suppressions'
+        indexes = (models.Index(fields=['kind', 'value_hash'], name='prospect_supp_kind_hash_idx'),)
+        constraints = (
+            # Upsert idempotente (bulk_create ignore_conflicts). A origem entra
+            # na chave para que retirar o opt-out (que apaga opt_out/backfill)
+            # não leve junto a linha da anonimização do mesmo identificador.
+            models.UniqueConstraint(
+                fields=['kind', 'value_hash', 'prospect_id', 'origin'],
+                condition=models.Q(prospect_id__isnull=False),
+                name='uniq_prospect_supp_with_prospect',
+            ),
+            models.UniqueConstraint(
+                fields=['kind', 'value_hash', 'origin'],
+                condition=models.Q(prospect_id__isnull=True),
+                name='uniq_prospect_supp_without_prospect',
+            ),
+        )
+
+    def __str__(self):
+        return f'{self.kind}:{self.value_hash[:8]}… ({self.origin})'
 
 
 class Proposal(models.Model):

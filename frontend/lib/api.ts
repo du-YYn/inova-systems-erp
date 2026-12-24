@@ -162,6 +162,70 @@ async function uploadFile<T = unknown>(endpoint: string, file: File, fieldName =
   return res.json();
 }
 
+export interface DownloadResult {
+  blob: Blob;
+  /** Nome do Content-Disposition; null quando o header não vem ou não é legível (CORS). */
+  filename: string | null;
+}
+
+/** Lê o nome do arquivo de `Content-Disposition` (filename*=UTF-8'' ou filename="..."). */
+function filenameFromDisposition(header: string | null): string | null {
+  if (!header) return null;
+  const star = /filename\*\s*=\s*(?:UTF-8'')?([^;]+)/i.exec(header);
+  if (star) {
+    try {
+      return decodeURIComponent(star[1].trim().replace(/^"|"$/g, ''));
+    } catch {
+      /* cai no filename= simples */
+    }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
+  return plain ? plain[1].trim() : null;
+}
+
+/**
+ * GET de arquivo (CSV, PDF...) com os cookies da sessão. Mesmo tratamento de
+ * 401 do `request` (renova o token uma vez e repete). Erro vira ApiError com a
+ * mensagem do backend (`detail`), para o chamador tratar 403/429.
+ */
+async function downloadFile(endpoint: string, params?: Record<string, string>): Promise<DownloadResult> {
+  const url = new URL(`${API_URL}${endpoint}`);
+  if (params) {
+    Object.entries(params).forEach(([key, value]) => {
+      if (value) url.searchParams.set(key, value);
+    });
+  }
+  const config: RequestInit = { method: 'GET', credentials: 'include' };
+
+  let res = await fetch(url.toString(), config);
+
+  if (res.status === 401 && !endpoint.includes('/accounts/')) {
+    const refreshed = await ensureRefresh();
+    if (refreshed) {
+      res = await fetch(url.toString(), config);
+    } else if (typeof window !== 'undefined' && !window.location.pathname.includes('/login')) {
+      window.location.href = '/login';
+    }
+  }
+
+  if (!res.ok) {
+    let errorData: unknown = {};
+    try {
+      errorData = await res.json();
+    } catch {
+      // corpo não é JSON
+    }
+    const message =
+      typeof errorData === 'object' && errorData !== null
+        ? Object.values(errorData as Record<string, unknown>).flat().join(' ')
+        : 'Erro no download';
+    throw new ApiError(message || 'Erro no download', res.status, errorData);
+  }
+
+  const blob = await res.blob();
+  return { blob, filename: filenameFromDisposition(res.headers.get('Content-Disposition')) };
+}
+
 export const api = {
   get: <T = unknown>(endpoint: string, params?: Record<string, string>, signal?: AbortSignal) =>
     request<T>(endpoint, { method: 'GET', params, signal }),
@@ -180,6 +244,9 @@ export const api = {
 
   upload: <T = unknown>(endpoint: string, file: File, fieldName?: string) =>
     uploadFile<T>(endpoint, file, fieldName),
+
+  download: (endpoint: string, params?: Record<string, string>) =>
+    downloadFile(endpoint, params),
 };
 
 export { ApiError };

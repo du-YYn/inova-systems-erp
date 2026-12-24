@@ -9,7 +9,8 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .models import Prospect, Proposal, Customer
-from .serializers import ProspectSerializer, ProposalSerializer, ProspectMessageSerializer
+from . import outbound
+from .serializers import ProspectListSerializer, ProposalSerializer, ProspectMessageSerializer
 from .n8n_auth import N8NApiKeyAuthentication, IsN8NBot
 
 logger = logging.getLogger('sales')
@@ -24,6 +25,19 @@ class N8NRateThrottle(SimpleRateThrottle):
             'scope': self.scope,
             'ident': request.META.get('REMOTE_ADDR', 'unknown'),
         }
+
+
+def _automation_eligible():
+    """Prospects que a automação do SDR (WhatsApp inbound) pode abordar.
+
+    Fora: quem pediu opt-out (LGPD) e todo lead do funil outbound — a cadência
+    do outbound é outra e o bot do inbound não o aborda nem faz follow-up até o
+    dono decidir. A BUSCA (LeadSearchView) continua achando lead outbound.
+    Quem casa com a lista de supressão sai depois, página a página
+    (outbound.suppressed_prospect_ids). As respostas do n8n usam
+    ProspectListSerializer: sem enrichment_data (minimização).
+    """
+    return Prospect.objects.exclude(opt_out_requested=True).exclude(Prospect.outbound_q())
 
 
 class N8NBaseView(APIView):
@@ -63,7 +77,7 @@ class NewLeadsView(N8NBaseView):
         if cursor < 0:
             cursor = 0
 
-        qs = Prospect.objects.filter(status='new').order_by('id')
+        qs = _automation_eligible().filter(status='new').order_by('id')
         if cursor:
             qs = qs.filter(id__gt=cursor)
 
@@ -71,7 +85,9 @@ class NewLeadsView(N8NBaseView):
         page = list(qs[: self.PAGE_SIZE + 1])
         has_next = len(page) > self.PAGE_SIZE
         page = page[: self.PAGE_SIZE]
-        data = ProspectSerializer(page, many=True).data
+        # Cursor segue a página inteira; os suprimidos só não são entregues.
+        suppressed = outbound.suppressed_prospect_ids(page)
+        data = ProspectListSerializer([p for p in page if p.id not in suppressed], many=True).data
 
         response = {
             'count': len(data),
@@ -116,7 +132,7 @@ class LeadSearchView(N8NBaseView):
             leads = Prospect.objects.filter(
                 contact_name__icontains=name.split()[0]
             ).order_by('-updated_at')[:10]
-        data = ProspectSerializer(leads, many=True).data
+        data = ProspectListSerializer(leads, many=True).data
         return Response({
             'count': len(data),
             'leads': data,
@@ -178,6 +194,7 @@ class LeadUpdateView(N8NBaseView):
 
         data = request.data
         updated_fields = []
+        old_opt_out = (prospect.opt_out_requested, prospect.opt_out_at)
 
         for field in self.ALLOWED_FIELDS:
             if field not in data:
@@ -220,11 +237,12 @@ class LeadUpdateView(N8NBaseView):
 
         if updated_fields:
             prospect.save(update_fields=updated_fields + ['updated_at'])
+            outbound.audit_opt_out_transition(request.user, prospect, *old_opt_out, request=request)
             logger.info(
                 f"n8n updated prospect {pk}: {', '.join(updated_fields)}"
             )
 
-        return Response(ProspectSerializer(prospect).data)
+        return Response(ProspectListSerializer(prospect).data)
 
 
 class FollowUpLeadsView(N8NBaseView):
@@ -251,7 +269,7 @@ class FollowUpLeadsView(N8NBaseView):
         )
 
         # Cenario 1: qualificados sem agendamento (qualified ha mais de 24h)
-        cenario_1 = Prospect.objects.filter(
+        cenario_1 = _automation_eligible().filter(
             base_filter,
             status='qualified',
             meeting_scheduled_at__isnull=True,
@@ -259,7 +277,7 @@ class FollowUpLeadsView(N8NBaseView):
         ).values_list('id', flat=True)
 
         # Cenario 2: no-show detectado (agendamento passou e meeting_attended is null)
-        cenario_2_detectado = Prospect.objects.filter(
+        cenario_2_detectado = _automation_eligible().filter(
             base_filter,
             status__in=['scheduled', 'pre_meeting'],
             meeting_scheduled_at__lt=now - timezone.timedelta(hours=1),
@@ -267,17 +285,19 @@ class FollowUpLeadsView(N8NBaseView):
         ).values_list('id', flat=True)
 
         # Cenario 2: ja marcados como no-show
-        cenario_2_marcado = Prospect.objects.filter(
+        cenario_2_marcado = _automation_eligible().filter(
             base_filter,
             status='no_show',
         ).values_list('id', flat=True)
 
         all_ids = set(cenario_1) | set(cenario_2_detectado) | set(cenario_2_marcado)
-        leads = Prospect.objects.filter(id__in=all_ids)
+        leads = list(Prospect.objects.filter(id__in=all_ids).order_by('id'))
+        suppressed = outbound.suppressed_prospect_ids(leads)
+        leads = [lead for lead in leads if lead.id not in suppressed]
         results = []
 
         for lead in leads:
-            lead_data = ProspectSerializer(lead).data
+            lead_data = ProspectListSerializer(lead).data
             if lead.id in cenario_1:
                 lead_data['cenario'] = 'cenario_1_nao_agendou'
             elif lead.id in cenario_2_detectado:
@@ -386,12 +406,31 @@ class SendEmailView(N8NBaseView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # LGPD: quem pediu opt-out (ou foi excluído/anonimizado com opt-out)
+        # não recebe e-mail da automação. Cada endereço do campo é extraído
+        # (nome de exibição, lista com ',' ou ';'); campo que não dá para
+        # interpretar também é recusado (lado seguro).
+        recipients = outbound.parse_recipients(to_email)
+        if recipients is None or outbound.email_blocked_by_opt_out(recipients):
+            from core.audit import log_audit
+            from core.logging_utils import mask_email
+            reason = 'destinatario_invalido' if recipients is None else 'opt_out_ou_supressao'
+            first = mask_email(recipients[0]) if recipients else '[ilegível]'
+            log_audit(
+                request.user, action='email_blocked_opt_out', resource_type='prospect',
+                details=f'destino={first} motivo={reason}', request=request,
+            )
+            return Response(
+                {'error': 'Envio bloqueado: destinatário inválido ou que pediu para não ser contatado.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
         try:
             send_mail(
                 subject=subject,
                 message='',  # texto plano vazio — usamos html_message
                 from_email=from_email,
-                recipient_list=[to_email],
+                recipient_list=recipients,
                 html_message=body,
                 fail_silently=False,
             )

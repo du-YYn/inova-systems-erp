@@ -1,6 +1,8 @@
 'use client';
 
-type Variant = 'success' | 'warning' | 'error' | 'info' | 'purple' | 'gold' | 'neutral';
+/** Variantes do selo — o tipo único do sistema (FunilTab e outbound importam daqui). */
+export type BadgeVariant = 'success' | 'warning' | 'error' | 'info' | 'purple' | 'gold' | 'neutral';
+type Variant = BadgeVariant;
 type Size = 'sm' | 'md';
 
 interface BadgeProps {
