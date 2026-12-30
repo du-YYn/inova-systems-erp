@@ -18,6 +18,17 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '@/lib/api';
 import { Sensitive } from '@/components/ui/Sensitive';
+import {
+  actionLabel,
+  engineLabel,
+  errorKindLabel,
+  fallbackLabel,
+  intentLabel,
+  plural,
+  providerLabel,
+  reasonLabel,
+  statusLabel,
+} from './outboundLabels';
 
 interface OutboundConfig {
   id: number;
@@ -26,6 +37,7 @@ interface OutboundConfig {
   whatsapp_enabled: boolean;
   email_enabled: boolean;
   whatsapp_require_opt_in: boolean;
+  ai_llm_enabled?: boolean;
   daily_cap_voice: number;
   daily_cap_whatsapp: number;
   daily_cap_email: number;
@@ -51,7 +63,33 @@ interface InteractionLogItem {
   status: string;
   outcome: string;
   error_message: string;
+  error_kind?: string;
+  attempt?: number;
+  next_retry_at?: string | null;
   created_at: string;
+}
+
+interface ProviderStatus {
+  provider: string;
+  ready: boolean;
+  missing: string[];
+}
+
+interface LlmInfo {
+  enabled_in_panel: boolean;
+  configured: boolean;
+  active: boolean;
+  provider: string;
+  model: string;
+  status_reason: string;
+  usage_today: {
+    calls: number;
+    call_limit: number;
+    tokens: number;
+    token_budget: number;
+    failures: number;
+    budget_blocks: number;
+  };
 }
 
 interface CadenceItem {
@@ -82,6 +120,13 @@ interface OpsDashboardResponse {
   failures_count: number;
   blocked_count: number;
   handoff_count: number;
+  uncertain_count?: number;
+  llm?: LlmInfo;
+  providers_status?: {
+    voice?: ProviderStatus;
+    whatsapp?: ProviderStatus;
+    email?: ProviderStatus;
+  };
   recent_failures: InteractionLogItem[];
   handoff_queue: CadenceItem[];
   recent_cadences: CadenceItem[];
@@ -95,6 +140,18 @@ interface SimulationReply {
   handoff_human: boolean;
   opt_out_triggered: boolean;
   meeting_scheduled: boolean;
+  meta?: {
+    engine?: string;
+    fallback_reason?: string;
+    // Preenchido quando a resposta veio de uma proteção automática (descadastro, manipulação, áudio...).
+    guard?: string;
+  };
+}
+
+function formatTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 }
 
 const STATE_LABELS: Record<string, string> = {
@@ -107,10 +164,10 @@ const STATE_LABELS: Record<string, string> = {
   meeting_offered: 'Horários Oferecidos',
   meeting_scheduled: 'Reunião Agendada',
   meeting_confirmed: 'Reunião Confirmada',
-  no_show_recovery: 'Recuperação No-Show',
+  no_show_recovery: 'Recuperar falta na reunião',
   handoff_human: 'Aguardando Humano',
   completed: 'Concluída',
-  stopped_opt_out: 'Parada (Opt-out)',
+  stopped_opt_out: 'Parada (descadastro)',
   failed: 'Falha Operacional',
 };
 
@@ -297,7 +354,7 @@ export default function OutboundOpsTab() {
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
-                  Automação Outbound Fase 2: {cfg.global_enabled ? 'Ativa' : 'Desligada (Modo Seguro)'}
+                  Automação da prospecção ativa: {cfg.global_enabled ? 'Ativa' : 'Desligada (Modo Seguro)'}
                 </h2>
                 <span className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-0.5 rounded-full bg-white/80 dark:bg-gray-800 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700">
                   <Clock className="w-3.5 h-3.5" />
@@ -305,8 +362,21 @@ export default function OutboundOpsTab() {
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-gray-600 dark:text-gray-300 mt-1">
-                Provedores atuais: Voz ({cfg.voice_provider}), WhatsApp ({cfg.whatsapp_provider}), E-mail ({cfg.email_provider}). Identidade da IA: {cfg.ai_assistant_name}.
+                Provedores atuais: Voz ({providerLabel(cfg.voice_provider)}), WhatsApp ({providerLabel(cfg.whatsapp_provider)}), E-mail ({providerLabel(cfg.email_provider)}). Identidade da IA: {cfg.ai_assistant_name}.
               </p>
+              {(
+                [
+                  ['Voz', cfg.voice_provider, data.providers_status?.voice],
+                  ['WhatsApp', cfg.whatsapp_provider, data.providers_status?.whatsapp],
+                  ['E-mail', cfg.email_provider, data.providers_status?.email],
+                ] as const
+              )
+                .filter(([, provider, st]) => st && !st.ready && provider !== 'simulated')
+                .map(([label, , st]) => (
+                  <p key={label} className="text-xs text-amber-700 dark:text-amber-300 mt-1">
+                    {label}: faltam variáveis no servidor{st && st.missing.length > 0 ? `: ${st.missing.join(', ')}` : ''}
+                  </p>
+                ))}
             </div>
           </div>
 
@@ -362,16 +432,21 @@ export default function OutboundOpsTab() {
             <div className="mt-2 flex items-baseline gap-3">
               <div>
                 <span className="text-2xl font-bold text-gray-900 dark:text-gray-100">{data.failures_count}</span>
-                <span className="text-xs text-gray-500 dark:text-gray-400 ml-1">falhas</span>
+                <span className="text-xs text-gray-500 dark:text-gray-400 ml-1">{data.failures_count === 1 ? 'falha' : 'falhas'}</span>
               </div>
               <div>
                 <span className="text-2xl font-bold text-amber-600 dark:text-amber-400">{data.handoff_count}</span>
-                <span className="text-xs text-gray-500 dark:text-gray-400 ml-1">handoffs</span>
+                <span className="text-xs text-gray-500 dark:text-gray-400 ml-1">aguardando humano</span>
               </div>
             </div>
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
-              {data.blocked_count} {data.blocked_count === 1 ? 'bloqueio preventivo' : 'bloqueios preventivos'} por regra (opt-out, teto ou interruptor).
+              {plural(data.blocked_count, 'bloqueio preventivo', 'bloqueios preventivos')} por regra (descadastro, limite diário ou interruptor).
             </p>
+            {(data.uncertain_count ?? 0) > 0 && (
+              <p className="text-xs text-amber-700 dark:text-amber-300 mt-1">
+                {plural(data.uncertain_count ?? 0, 'envio incerto', 'envios incertos')} (não reenviados).
+              </p>
+            )}
           </div>
         </div>
       )}
@@ -384,7 +459,7 @@ export default function OutboundOpsTab() {
             <div className="flex items-center gap-2 mb-3">
               <Power className="w-5 h-5 text-accent-gold" />
               <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100">
-                Interruptores de Emergência e Compliance
+                Interruptores de emergência e regras de contato
               </h3>
             </div>
             <p className="text-xs text-gray-500 dark:text-gray-400 mb-3">
@@ -392,40 +467,47 @@ export default function OutboundOpsTab() {
             </p>
 
             <SwitchRow
-              label="Interruptor Geral (Master)"
+              label="Interruptor geral"
               description="Desliga imediatamente todos os disparos automáticos em voz, WhatsApp e e-mail."
               checked={cfg.global_enabled}
               disabled={saving}
               dangerWhenOn
-              onToggle={() => patchConfig({ global_enabled: !cfg.global_enabled }, 'Interruptor Geral')}
+              onToggle={() => patchConfig({ global_enabled: !cfg.global_enabled }, 'Interruptor geral')}
             />
             <SwitchRow
-              label="Canal Voz IA / Telefonia"
-              description={`Teto de ${cfg.daily_cap_voice} ligações/dia com exclusividade contra API do WhatsApp.`}
+              label="Canal de ligações com voz de IA"
+              description={`Limite de ${cfg.daily_cap_voice} ligações por dia. Quem recebe ligação não recebe abordagem fria pelo WhatsApp.`}
               checked={cfg.voice_enabled}
               disabled={saving}
               onToggle={() => patchConfig({ voice_enabled: !cfg.voice_enabled }, 'Canal Voz')}
             />
             <SwitchRow
-              label="Canal WhatsApp Cloud API"
-              description={`Teto de ${cfg.daily_cap_whatsapp} abordagens/dia em coexistência.`}
+              label="Canal WhatsApp oficial"
+              description={`Limite de ${cfg.daily_cap_whatsapp} mensagens automáticas por dia, no mesmo número do WhatsApp do celular.`}
               checked={cfg.whatsapp_enabled}
               disabled={saving}
               onToggle={() => patchConfig({ whatsapp_enabled: !cfg.whatsapp_enabled }, 'Canal WhatsApp')}
             />
             <SwitchRow
-              label="Canal E-mail Frio (Sequência 0/1/4/8)"
-              description={`Teto de ${cfg.daily_cap_email} envios/dia em ferramenta própria (fora do Resend).`}
+              label="Canal de e-mail (sequência nos dias 0, 1, 4 e 8)"
+              description={`Limite de ${cfg.daily_cap_email} envios por dia, por ferramenta própria de e-mail (fora do Resend).`}
               checked={cfg.email_enabled}
               disabled={saving}
               onToggle={() => patchConfig({ email_enabled: !cfg.email_enabled }, 'Canal E-mail')}
             />
             <SwitchRow
-              label="Exigir autorização (Opt-in) no WhatsApp"
+              label="Exigir autorização do lead para WhatsApp"
               description="Padrão recomendado: dispara WhatsApp automático apenas para leads com prova registrada."
               checked={cfg.whatsapp_require_opt_in}
               disabled={saving}
-              onToggle={() => patchConfig({ whatsapp_require_opt_in: !cfg.whatsapp_require_opt_in }, 'Exigência de Opt-in')}
+              onToggle={() => patchConfig({ whatsapp_require_opt_in: !cfg.whatsapp_require_opt_in }, 'Exigência de autorização')}
+            />
+            <SwitchRow
+              label="Responder com modelo de IA no WhatsApp"
+              description="Com a chave configurada no servidor, a assistente usa o modelo de IA; sem chave, segue as regras fixas."
+              checked={cfg.ai_llm_enabled ?? false}
+              disabled={saving}
+              onToggle={() => patchConfig({ ai_llm_enabled: !cfg.ai_llm_enabled }, 'Resposta com modelo de IA')}
             />
           </div>
 
@@ -439,7 +521,7 @@ export default function OutboundOpsTab() {
                 </h3>
               </div>
               <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300">
-                {data.recent_failures.length} {data.recent_failures.length === 1 ? 'evento' : 'eventos'}
+                {plural(data.recent_failures.length, 'evento', 'eventos')}
               </span>
             </div>
 
@@ -464,13 +546,31 @@ export default function OutboundOpsTab() {
                       <span className="font-semibold text-gray-900 dark:text-gray-100 truncate">
                         <Sensitive>{item.company_name || `Lead #${item.prospect_id}`}</Sensitive>
                       </span>
-                      <span className="shrink-0 uppercase tracking-wide text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/80 dark:bg-gray-800 text-gray-700 dark:text-gray-300">
-                        {CHANNEL_LABELS[item.channel] || item.channel} · {item.status}
+                      <span className="shrink-0 tracking-wide text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/80 dark:bg-gray-800 text-gray-700 dark:text-gray-300">
+                        {CHANNEL_LABELS[item.channel] || item.channel} · {statusLabel(item.status)}
                       </span>
                     </div>
                     <p className="text-gray-700 dark:text-gray-300 mt-1">
-                      {item.error_message || item.outcome}
+                      {reasonLabel(item.outcome) || item.error_message || item.outcome}
                     </p>
+                    {(item.status === 'failed' || item.status === 'uncertain') &&
+                      item.error_message &&
+                      item.error_message !== item.outcome && (
+                        <p className="text-gray-500 dark:text-gray-400 mt-0.5">
+                          {item.error_kind ? `${errorKindLabel(item.error_kind)}: ` : ''}
+                          {item.error_message}
+                        </p>
+                      )}
+                    {item.status === 'uncertain' && (
+                      <p className="text-amber-700 dark:text-amber-300 mt-0.5">
+                        Pode ter sido entregue; confira antes de reenviar.
+                      </p>
+                    )}
+                    {item.next_retry_at && (
+                      <p className="text-gray-500 dark:text-gray-400 mt-0.5">
+                        Nova tentativa automática às {formatTime(item.next_retry_at)}.
+                      </p>
+                    )}
                   </div>
                 ))}
               </div>
@@ -479,7 +579,81 @@ export default function OutboundOpsTab() {
         </div>
       )}
 
-      {/* Grid secundário: Fila de Handoff Humano + Simulador Local da IA */}
+      {/* Assistente com IA */}
+      {data?.llm && (
+        <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-5 shadow-card">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="flex items-center gap-2">
+              <Bot className="w-5 h-5 text-accent-gold" />
+              <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100">Assistente com IA</h3>
+            </div>
+            <span
+              className={`text-xs font-medium px-2.5 py-0.5 rounded-full ${
+                data.llm.active
+                  ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200'
+                  : 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              {data.llm.active
+                ? `Ativa com ${data.llm.model} (${providerLabel(data.llm.provider)})`
+                : `Usando regras fixas: ${fallbackLabel(data.llm.status_reason) || 'motivo não informado'}`}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {[
+              {
+                key: 'calls',
+                label: 'Chamadas hoje',
+                used: data.llm.usage_today.calls,
+                cap: data.llm.usage_today.call_limit,
+              },
+              {
+                key: 'tokens',
+                label: 'Tokens hoje',
+                used: data.llm.usage_today.tokens,
+                cap: data.llm.usage_today.token_budget,
+              },
+            ].map(({ key, label, used, cap }) => {
+              const pct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
+              return (
+                <div key={key}>
+                  <div className="flex items-baseline justify-between text-xs text-gray-500 dark:text-gray-400">
+                    <span className="font-medium">{label}</span>
+                    <span>
+                      <span className="text-base font-bold text-gray-900 dark:text-gray-100">
+                        {used.toLocaleString('pt-BR')}
+                      </span>{' '}
+                      / {cap.toLocaleString('pt-BR')}
+                    </span>
+                  </div>
+                  <div
+                    className="mt-2 h-2 w-full rounded-full bg-gray-100 dark:bg-gray-700 overflow-hidden"
+                    role="progressbar"
+                    aria-label={label}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={pct}
+                  >
+                    <div
+                      className={`h-full rounded-full transition-all ${pct >= 90 ? 'bg-red-500' : 'bg-accent-gold'}`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <p className="text-xs text-gray-500 dark:text-gray-400 mt-3">
+            {plural(data.llm.usage_today.failures, 'falha', 'falhas')} hoje
+            {data.llm.usage_today.budget_blocks > 0
+              ? `; ${plural(data.llm.usage_today.budget_blocks, 'bloqueio', 'bloqueios')} por limite diário`
+              : ''}
+            .
+          </p>
+        </div>
+      )}
+
+      {/* Grid secundário: Fila de atendimento humano + Simulador Local da IA */}
       {data && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* Fila de Handoff Humano */}
@@ -487,7 +661,7 @@ export default function OutboundOpsTab() {
             <div className="flex items-center gap-2 mb-3">
               <UserCheck className="w-5 h-5 text-accent-gold" />
               <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100">
-                Fila de Handoff Humano (John)
+                Fila de atendimento humano (John)
               </h3>
             </div>
             {data.handoff_queue.length === 0 ? (
@@ -510,7 +684,7 @@ export default function OutboundOpsTab() {
                       </span>
                     </div>
                     <p className="text-xs text-gray-600 dark:text-gray-400 mt-1">
-                      Motivo: {item.handoff_reason || 'Solicitado pelo lead'}
+                      Motivo: {reasonLabel(item.handoff_reason) || 'Solicitado pelo lead'}
                     </p>
                   </div>
                 ))}
@@ -527,7 +701,7 @@ export default function OutboundOpsTab() {
               </h3>
             </div>
             <p className="text-xs text-gray-500 dark:text-gray-400 mb-3">
-              Teste respostas fora do roteiro (opt-out informal, preço, &quot;é robô?&quot;, áudio, injeção de prompt) com segurança.
+              Usa o mesmo motor da conversa real (modelo de IA, se ligado), não envia nada ao lead e não altera o cadastro. Teste respostas fora do roteiro: descadastro informal, preço, &quot;é robô?&quot;, áudio, tentativas de manipular a assistente.
             </p>
 
             <div className="space-y-3">
@@ -580,19 +754,30 @@ export default function OutboundOpsTab() {
                 <div className="p-3 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 text-xs space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-gray-900 dark:text-gray-100">
-                      Intenção: {simResult.intent}
+                      Intenção: {intentLabel(simResult.intent)}
                     </span>
                     <span className="px-2 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200">
-                      Ação: {simResult.action}
+                      Ação: {actionLabel(simResult.action)}
                     </span>
+                    {simResult.meta?.engine && (
+                      <span className="px-2 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200">
+                        {simResult.meta.guard
+                          ? 'Motor: Proteção automática (resposta fixa)'
+                          : `Motor: ${engineLabel(simResult.meta.engine)}${
+                              simResult.meta.fallback_reason
+                                ? ` (${fallbackLabel(simResult.meta.fallback_reason) || reasonLabel(simResult.meta.fallback_reason)})`
+                                : ''
+                            }`}
+                      </span>
+                    )}
                     {simResult.opt_out_triggered && (
                       <span className="px-2 py-0.5 rounded bg-red-100 dark:bg-red-900/40 text-red-700 dark:text-red-300 font-semibold">
-                        Opt-out Universal Ativado
+                        Descadastro feito em todos os canais
                       </span>
                     )}
                     {simResult.handoff_human && (
                       <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 font-semibold">
-                        Handoff Humano
+                        Passada para humano
                       </span>
                     )}
                   </div>

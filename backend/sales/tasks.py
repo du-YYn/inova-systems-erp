@@ -4,6 +4,15 @@ from celery import shared_task
 from datetime import timedelta, date
 from django.db import transaction
 
+# Tarefas da prospecção outbound Fase 2: o autodiscover do Celery só importa
+# `sales.tasks`, então o import abaixo registra as tarefas do submódulo.
+from .outbound_fase2.tasks import (  # noqa: F401
+    process_email_sequence,
+    process_whatsapp_message,
+    retry_safe_failures,
+    send_meeting_reminders,
+)
+
 logger = logging.getLogger('sales')
 
 

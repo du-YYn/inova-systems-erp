@@ -1141,6 +1141,10 @@ class OutboundAutomationConfig(models.Model):
     )
     whatsapp_script_config = models.JSONField(default=dict, blank=True)
 
+    # Modelo de linguagem nas respostas do WhatsApp (ADR-007). Desligado por padrão;
+    # mesmo ligado, só vale com provedor/modelo/chave nas variáveis de ambiente.
+    ai_llm_enabled = models.BooleanField(default=False)
+
     updated_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
         null=True, blank=True, related_name='outbound_config_updates',
@@ -1223,7 +1227,11 @@ class OutboundCadence(models.Model):
 
     # Qualificação IA no WhatsApp
     ai_stage = models.PositiveSmallIntegerField(default=0)
+    # Turnos recentes da conversa (texto com dados pessoais mascarados) e marcadores
+    # como "já se identificou como assistente virtual". Limitado a N turnos.
     ai_context = models.JSONField(default=dict, blank=True)
+    # Última mensagem recebida do lead pelo webhook: abre a janela de 24h da Meta.
+    whatsapp_last_inbound_at = models.DateTimeField(null=True, blank=True)
 
     # Agendamento e anti no-show
     offered_slots = models.JSONField(default=list, blank=True)
@@ -1236,6 +1244,13 @@ class OutboundCadence(models.Model):
     email_stopped_reason = models.CharField(
         max_length=30, choices=EMAIL_STOP_REASON_CHOICES, blank=True, default='',
     )
+    # Tentativas seguidas do passo atual (retentativa segura com espera crescente).
+    email_attempts = models.PositiveSmallIntegerField(default=0)
+    # Provedor de campanha (Smartlead): a sequência roda lá; o ERP inscreve e
+    # propaga paradas (resposta no WhatsApp, agendamento, descadastro).
+    email_provider_ref = models.CharField(max_length=120, blank=True, default='')
+    email_enrolled_at = models.DateTimeField(null=True, blank=True)
+    email_provider_stop_synced_at = models.DateTimeField(null=True, blank=True)
 
     # Handoff humano e visibilidade operacional de falhas
     handoff_reason = models.CharField(max_length=255, blank=True, default='')
@@ -1284,6 +1299,9 @@ class OutboundInteractionLog(models.Model):
         ('replied', 'Respondido'),
         ('blocked', 'Bloqueado por Regra'),
         ('failed', 'Falha'),
+        ('read', 'Lida'),
+        # O provedor pode ter recebido (tempo esgotado depois do envio): não reenviar.
+        ('uncertain', 'Resultado incerto'),
     ]
 
     prospect = models.ForeignKey(
@@ -1298,6 +1316,13 @@ class OutboundInteractionLog(models.Model):
     duration_seconds = models.PositiveIntegerField(default=0)
     payload_summary = models.JSONField(default=dict, blank=True)
     error_message = models.TextField(blank=True, default='')
+    # Classificação da falha (timeout, network, auth, rate_limited...) para o painel.
+    error_kind = models.CharField(max_length=40, blank=True, default='')
+    # Retentativa segura (ADR-009): número da tentativa e quando repetir.
+    attempt = models.PositiveSmallIntegerField(default=1)
+    next_retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Chave lógica da ação (ex.: lembrete D-1 de uma reunião): evita envio duplicado.
+    dedupe_key = models.CharField(max_length=120, blank=True, default='', db_index=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
         null=True, blank=True, related_name='outbound_interactions_created',
@@ -1314,3 +1339,69 @@ class OutboundInteractionLog(models.Model):
 
     def __str__(self):
         return f"Interaction({self.channel}/{self.direction}/{self.status} prospect={self.prospect_id})"
+
+
+class OutboundWebhookReceipt(models.Model):
+    """Recibo de evento de webhook: (provedor, id do evento) único = processa no máximo uma vez.
+
+    A Meta reenvia por até 7 dias e pode duplicar; Retell e Smartlead também reenviam.
+    O recibo é gravado ANTES de processar; se o processamento falhar, fica 'failed'
+    e visível no painel, sem reprocessar (nunca responder duas vezes ao lead).
+    """
+
+    PROVIDER_CHOICES = [
+        ('meta_whatsapp', 'WhatsApp (Meta)'),
+        ('retell', 'Retell (voz)'),
+        ('smartlead', 'Smartlead (e-mail)'),
+    ]
+    STATUS_CHOICES = [
+        ('processing', 'Processando'),
+        ('processed', 'Processado'),
+        ('ignored', 'Ignorado'),
+        ('failed', 'Falhou'),
+    ]
+
+    provider = models.CharField(max_length=30, choices=PROVIDER_CHOICES)
+    event_id = models.CharField(max_length=200)
+    event_type = models.CharField(max_length=60, blank=True, default='')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='processing', db_index=True)
+    prospect = models.ForeignKey(
+        Prospect, on_delete=models.SET_NULL, null=True, blank=True, related_name='outbound_webhook_receipts',
+    )
+    error_message = models.TextField(blank=True, default='')
+    received_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    processed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'outbound_webhook_receipts'
+        ordering = ['-received_at', '-id']
+        constraints = [
+            models.UniqueConstraint(fields=['provider', 'event_id'], name='outbound_webhook_receipt_uniq'),
+        ]
+
+    def __str__(self):
+        return f"WebhookReceipt({self.provider}:{self.event_id} {self.status})"
+
+
+class OutboundLLMUsageDay(models.Model):
+    """Uso diário do modelo de linguagem (dia no fuso da operação) para os tetos de custo.
+
+    `reserved_tokens` conta chamadas em andamento, para dois processos não estourarem
+    o teto ao mesmo tempo (reserva com select_for_update).
+    """
+
+    day = models.DateField(unique=True)
+    calls = models.PositiveIntegerField(default=0)
+    input_tokens = models.PositiveBigIntegerField(default=0)
+    output_tokens = models.PositiveBigIntegerField(default=0)
+    reserved_tokens = models.PositiveBigIntegerField(default=0)
+    failures = models.PositiveIntegerField(default=0)
+    budget_blocks = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'outbound_llm_usage_days'
+        ordering = ['-day']
+
+    def __str__(self):
+        return f"LLMUsage({self.day}: {self.calls} chamadas)"

@@ -18,6 +18,8 @@ from .views import (
     ProspectVoiceDispatchView,
     ProspectWhatsAppOptInView,
     ProspectWhatsAppSendView,
+    RetellWebhookView,
+    SmartleadWebhookView,
     WhatsAppWebhookView,
 )
 
@@ -25,6 +27,8 @@ urlpatterns = [
     path('config/', OutboundConfigView.as_view(), name='outbound-f2-config'),
     path('ops-dashboard/', OutboundOpsDashboardView.as_view(), name='outbound-f2-ops-dashboard'),
     path('whatsapp-webhook/', WhatsAppWebhookView.as_view(), name='outbound-f2-whatsapp-webhook'),
+    path('retell-webhook/', RetellWebhookView.as_view(), name='outbound-f2-retell-webhook'),
+    path('smartlead-webhook/', SmartleadWebhookView.as_view(), name='outbound-f2-smartlead-webhook'),
     path('email-sequence/tick/', EmailSequenceTickView.as_view(), name='outbound-f2-email-tick'),
     path('prospects/<int:prospect_id>/call-attempt/', ProspectCallAttemptView.as_view(), name='outbound-f2-call-attempt'),
     path('prospects/<int:prospect_id>/voice-dispatch/', ProspectVoiceDispatchView.as_view(), name='outbound-f2-voice-dispatch'),

@@ -12,8 +12,6 @@ from django.contrib.auth import get_user_model
 from django.test import override_settings
 from rest_framework.test import APIClient
 
-User = get_user_model()
-
 from sales.models import (
     OutboundAutomationConfig,
     OutboundCadence,
@@ -46,6 +44,8 @@ from sales.outbound_fase2.state_machine import (
     transition_cadence,
     trigger_universal_opt_out,
 )
+
+User = get_user_model()
 
 BRT = ZoneInfo('America/Sao_Paulo')
 BIZ_WEDNESDAY_11H = datetime(2027, 1, 6, 11, 0, tzinfo=BRT)

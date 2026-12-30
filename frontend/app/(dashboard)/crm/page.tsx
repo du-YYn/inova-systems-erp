@@ -17,7 +17,7 @@ const tabs: { key: Tab; label: string; icon: React.ElementType }[] = [
   { key: 'funil', label: 'Funil', icon: Target },
   { key: 'propostas', label: 'Propostas', icon: FileText },
   { key: 'atividades', label: 'Histórico', icon: Clock },
-  { key: 'automacao', label: 'Automação Outbound', icon: Bot },
+  { key: 'automacao', label: 'Automação de prospecção', icon: Bot },
 ];
 
 export default function CRMPage() {

@@ -10,10 +10,11 @@ from django.utils import timezone
 from sales.models import OutboundCadence, OutboundInteractionLog, Prospect
 from .state_machine import (
     OutboundRuleError,
-    dispatch_whatsapp_message,
     get_automation_config,
     get_or_create_cadence,
     is_prospect_suppressed,
+    whatsapp_provider_enforces_window,
+    whatsapp_service_window_open,
 )
 
 WEEKDAY_NAMES_PT = ['segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado', 'domingo']
@@ -136,8 +137,28 @@ def confirm_meeting_attendance(prospect: Prospect, *, user=None) -> OutboundCade
     return cadence
 
 
+def claim_reminder(cadence_pk: int, purpose: str, ts: datetime) -> bool:
+    """Compare-and-set do lembrete: só quem vê o campo vazio consegue marcá-lo (clique duplo
+    no painel ou tarefa concorrente não mandam dois lembretes)."""
+    field = f'{purpose}_sent_at'
+    return bool(OutboundCadence.objects.filter(pk=cadence_pk, **{f'{field}__isnull': True}).update(**{field: ts}))
+
+
+def _release_reminder(cadence_pk: int, purpose: str, ts: datetime) -> None:
+    field = f'{purpose}_sent_at'
+    OutboundCadence.objects.filter(pk=cadence_pk, **{field: ts}).update(**{field: None})
+
+
 def send_due_reminders(prospect: Prospect, *, now: datetime | None = None, user=None) -> list[str]:
-    """Envia lembretes anti no-show (véspera D-1 e dia D-0) de forma idempotente."""
+    """Envia lembretes anti no-show (véspera D-1 e dia D-0) de forma idempotente.
+
+    Cada lembrete tem chave lógica (lead + horário da reunião): sai uma vez só, mesmo com
+    duas tarefas rodando; falha segura é repetida pela tarefa de retentativas. Com o
+    WhatsApp oficial (Meta) e a janela de 24h fechada, usa o modelo aprovado configurado
+    em ``whatsapp_script_config`` (``reminder_d1_template`` / ``reminder_d0_template``).
+    """
+    from .automation import send_automated_whatsapp  # automation importa este módulo
+
     sent: list[str] = []
     if not prospect.meeting_scheduled_at or is_prospect_suppressed(prospect):
         return sent
@@ -147,34 +168,52 @@ def send_due_reminders(prospect: Prospect, *, now: datetime | None = None, user=
     if cadence.state not in ('meeting_scheduled', 'meeting_confirmed'):
         return sent
 
+    cfg = get_automation_config()
+    script = cfg.whatsapp_script_config if isinstance(cfg.whatsapp_script_config, dict) else {}
     hours_until = (prospect.meeting_scheduled_at - ts).total_seconds() / 3600.0
-    tz = ZoneInfo(get_automation_config().window_timezone or 'America/Sao_Paulo')
+    tz = ZoneInfo(cfg.window_timezone or 'America/Sao_Paulo')
     local_meeting = prospect.meeting_scheduled_at.astimezone(tz)
     when_txt = local_meeting.strftime('%d/%m às %H:%M')
+    use_template = whatsapp_provider_enforces_window(cfg.whatsapp_provider) and not whatsapp_service_window_open(cadence, ts)
+    variables = {'nome': (prospect.contact_name or '').split(' ')[0] or 'tudo bem', 'data_hora': when_txt}
 
+    reminders = []
     # Lembrete D-1 (entre 12h e 30h antes)
     if 12.0 <= hours_until <= 30.0 and not cadence.reminder_d1_sent_at:
-        msg = (
+        reminders.append(('reminder_d1', (
             f"Olá {prospect.contact_name or ''}! Aqui é a Assistente Virtual da Inova. "
             f"Passando para lembrar da nossa reunião amanhã ({when_txt}). Podemos manter confirmado?"
-        )
-        res, _ = dispatch_whatsapp_message(prospect, msg, is_cold_api=False, user=user, now=ts)
-        if res.ok:
-            cadence.reminder_d1_sent_at = ts
-            cadence.save(update_fields=['reminder_d1_sent_at', 'updated_at'])
-            sent.append('reminder_d1')
-
+        )))
     # Lembrete D-0 (entre 0.5h e 4h antes)
     if 0.5 <= hours_until <= 4.0 and not cadence.reminder_d0_sent_at:
-        msg = (
+        reminders.append(('reminder_d0', (
             f"Olá {prospect.contact_name or ''}! Assistente Virtual da Inova por aqui. "
             f"Nossa reunião com o especialista é hoje ({when_txt}). Nos vemos em breve!"
+        )))
+
+    for purpose, text in reminders:
+        if not claim_reminder(cadence.pk, purpose, ts):
+            continue  # outro processo já está cuidando deste lembrete
+        template = str(script.get(f'{purpose}_template') or '').strip() if use_template else ''
+        res, _ = send_automated_whatsapp(
+            prospect,
+            purpose=purpose,
+            dedupe_key=f'{purpose}:{prospect.pk}:{prospect.meeting_scheduled_at.isoformat()}',
+            text='' if template else text,
+            template_name=template,
+            template_language=str(script.get('template_language') or ''),
+            template_variables=variables if template else None,
+            now=ts,
+            user=user,
         )
-        res, _ = dispatch_whatsapp_message(prospect, msg, is_cold_api=False, user=user, now=ts)
-        if res.ok:
-            cadence.reminder_d0_sent_at = ts
-            cadence.save(update_fields=['reminder_d0_sent_at', 'updated_at'])
-            sent.append('reminder_d0')
+        if res is not None and (res.ok or res.uncertain):
+            # Enviado, ou incerto (pode ter chegado): fica marcado e não sai de novo.
+            setattr(cadence, f'{purpose}_sent_at', ts)
+            if res.ok:
+                sent.append(purpose)
+        else:
+            # Bloqueado, falhou (a retentativa segura marca quando sair) ou já tratado antes.
+            _release_reminder(cadence.pk, purpose, ts)
 
     return sent
 

@@ -35,10 +35,18 @@ class OutboundAutomationConfigSerializer(serializers.ModelSerializer):
             'email_provider',
             'ai_assistant_name',
             'whatsapp_script_config',
+            'ai_llm_enabled',
             'updated_by_name',
             'updated_at',
         ]
         read_only_fields = ['id', 'updated_by_name', 'updated_at']
+
+    # Provedor precisa ser do canal certo e estar implementado (Vapi/Instantly não estão: ADR-008/006).
+    CHANNEL_PROVIDERS = {
+        'voice_provider': ('simulated', 'twilio_retell'),
+        'whatsapp_provider': ('simulated', 'meta_cloud_api'),
+        'email_provider': ('simulated', 'smartlead'),
+    }
 
     def get_updated_by_name(self, obj):
         if not obj.updated_by:
@@ -46,6 +54,11 @@ class OutboundAutomationConfigSerializer(serializers.ModelSerializer):
         return obj.updated_by.get_full_name() or obj.updated_by.username
 
     def validate(self, attrs):
+        for field, allowed in self.CHANNEL_PROVIDERS.items():
+            if field in attrs and attrs[field] not in allowed:
+                raise serializers.ValidationError({
+                    field: f"Provedor indisponível para este canal. Opções: {', '.join(allowed)}.",
+                })
         start = attrs.get('window_start_hour', getattr(self.instance, 'window_start_hour', 9))
         end = attrs.get('window_end_hour', getattr(self.instance, 'window_end_hour', 18))
         if start >= end or start > 23 or end > 24:
@@ -86,7 +99,7 @@ class OutboundInteractionLogSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'prospect_id', 'company_name', 'channel', 'direction',
             'provider', 'external_id', 'status', 'outcome', 'duration_seconds',
-            'payload_summary', 'error_message', 'created_at',
+            'payload_summary', 'error_message', 'error_kind', 'attempt', 'next_retry_at', 'created_at',
         ]
         read_only_fields = fields
 
@@ -122,7 +135,7 @@ class WhatsAppSendInputSerializer(serializers.Serializer):
 
 class AISimulateInputSerializer(serializers.Serializer):
     text = serializers.CharField(max_length=2000, required=False, allow_blank=True, default='')
-    message_type = serializers.ChoiceField(choices=['text', 'audio'], default='text')
+    message_type = serializers.ChoiceField(choices=['text', 'audio', 'media'], default='text')
 
 
 class ConfirmSlotInputSerializer(serializers.Serializer):

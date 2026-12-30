@@ -7,11 +7,11 @@ from zoneinfo import ZoneInfo
 import pytest
 from django.contrib.auth import get_user_model
 
-User = get_user_model()
-
 from sales.models import Prospect, ProspectOptOutSuppression
 from sales.outbound_fase2.ai_qualifier import evaluate_inbound_message
 from sales.outbound_fase2.scheduler import offer_meeting_slots
+
+User = get_user_model()
 
 BRT = ZoneInfo('America/Sao_Paulo')
 NOW = datetime(2027, 1, 6, 11, 0, tzinfo=BRT)

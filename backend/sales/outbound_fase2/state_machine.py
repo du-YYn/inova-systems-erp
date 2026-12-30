@@ -1,7 +1,7 @@
 """Máquina de estados, governança, exclusividade, opt-in e opt-out universal (Fase 2)."""
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db import transaction
@@ -20,6 +20,10 @@ from .adapters import (
     get_voice_adapter,
     get_whatsapp_adapter,
 )
+from .retry_policy import next_retry_time
+
+# Janela de atendimento da Meta: texto livre só até 24h depois da última mensagem do lead.
+WHATSAPP_SERVICE_WINDOW = timedelta(hours=24)
 
 # Transições válidas da máquina de estados da cadência outbound
 VALID_TRANSITIONS: dict[str, set[str]] = {
@@ -76,6 +80,16 @@ def get_automation_config() -> OutboundAutomationConfig:
 
 def get_or_create_cadence(prospect: Prospect) -> OutboundCadence:
     cadence, _ = OutboundCadence.objects.get_or_create(prospect=prospect)
+    return cadence
+
+
+def mark_handoff(prospect: Prospect, reason: str, ts: datetime | None = None) -> OutboundCadence:
+    """Passa a conversa para humano: a assistente para de responder (só descadastro segue valendo)."""
+    cadence = get_or_create_cadence(prospect)
+    cadence.state = 'handoff_human'
+    cadence.handoff_reason = (reason or '')[:250]
+    cadence.handoff_at = ts or timezone.now()
+    cadence.save(update_fields=['state', 'handoff_reason', 'handoff_at', 'updated_at'])
     return cadence
 
 
@@ -275,14 +289,18 @@ def trigger_universal_opt_out(
     )
 
     cadence = get_or_create_cadence(prospect)
+    previous_email_stop = cadence.email_stopped_reason
     cadence.state = 'stopped_opt_out'
     cadence.whatsapp_opt_in_granted = False
     cadence.email_stopped_reason = 'opt_out'
     cadence.email_next_send_at = None
-    cadence.save(update_fields=[
-        'state', 'whatsapp_opt_in_granted', 'email_stopped_reason',
-        'email_next_send_at', 'updated_at',
-    ])
+    fields = ['state', 'whatsapp_opt_in_granted', 'email_stopped_reason', 'email_next_send_at', 'updated_at']
+    if cadence.email_enrolled_at and previous_email_stop != 'opt_out':
+        # Lead que já estava só PAUSADO na campanha (resposta, agendamento): o descadastro
+        # precisa ser propagado de novo como descadastro (LGPD), não pode ficar como pausa.
+        cadence.email_provider_stop_synced_at = None
+        fields.append('email_provider_stop_synced_at')
+    cadence.save(update_fields=fields)
 
     OutboundInteractionLog.objects.create(
         prospect=prospect,
@@ -317,9 +335,14 @@ def record_call_attempt(
     whatsapp_opt_in_proof: str = '',
     user=None,
     now: datetime | None = None,
+    existing_log: OutboundInteractionLog | None = None,
 ) -> OutboundInteractionLog:
     """Registra tentativa/resultado de ligação, atualiza last_contact_at automaticamente
-    e aplica exclusividade, consentimento WhatsApp ou opt-out."""
+    e aplica exclusividade, consentimento WhatsApp ou opt-out.
+
+    ``existing_log``: registro do disparo (webhook do provedor de voz) a ser atualizado
+    com o resultado, em vez de criar outro (a mesma ligação não conta duas vezes no teto).
+    """
     if outcome not in VALID_CALL_OUTCOMES:
         raise OutboundRuleError(f"Resultado de ligação inválido: '{outcome}'.")
     if is_prospect_suppressed(prospect):
@@ -358,18 +381,26 @@ def record_call_attempt(
         'invalid_number': 'failed',
     }[outcome]
 
-    log_entry = OutboundInteractionLog.objects.create(
-        prospect=prospect,
-        channel='voice',
-        direction='outbound',
-        provider=provider,
-        external_id=external_id,
-        status=log_status,
-        outcome=outcome,
-        duration_seconds=max(0, int(duration_seconds or 0)),
-        payload_summary={'summary': summary[:300]},
-        created_by=user,
-    )
+    if existing_log is not None:
+        log_entry = existing_log
+        log_entry.status = log_status
+        log_entry.outcome = outcome
+        log_entry.duration_seconds = max(0, int(duration_seconds or 0))
+        log_entry.payload_summary = {**(log_entry.payload_summary or {}), 'summary': summary[:300]}
+        log_entry.save(update_fields=['status', 'outcome', 'duration_seconds', 'payload_summary'])
+    else:
+        log_entry = OutboundInteractionLog.objects.create(
+            prospect=prospect,
+            channel='voice',
+            direction='outbound',
+            provider=provider,
+            external_id=external_id,
+            status=log_status,
+            outcome=outcome,
+            duration_seconds=max(0, int(duration_seconds or 0)),
+            payload_summary={'summary': summary[:300]},
+            created_by=user,
+        )
 
     if outcome == 'opt_out':
         trigger_universal_opt_out(
@@ -404,11 +435,18 @@ def dispatch_voice_call(
     user=None,
     now: datetime | None = None,
 ) -> tuple[DispatchResult, OutboundInteractionLog]:
-    """Dispara ligação via adaptador de voz respeitando todas as guardas."""
+    """Dispara ligação via adaptador de voz respeitando todas as guardas.
+
+    Chave de idempotência = lead + nº do disparo bem-sucedido seguinte: clique duplo ou
+    nova tentativa depois de resultado incerto reaproveitam a chave (o provedor não liga
+    duas vezes); depois de um disparo aceito, o próximo ganha chave nova.
+    """
     cfg = get_automation_config()
+    ts = now or timezone.now()
     allowed, reason = check_dispatch_allowed(prospect, 'voice', now=now, config=cfg)
     if not allowed:
-        log_entry = OutboundInteractionLog.objects.create(
+        log_entry = _create_log(
+            now,
             prospect=prospect,
             channel='voice',
             direction='outbound',
@@ -423,14 +461,19 @@ def dispatch_voice_call(
     cadence = get_or_create_cadence(prospect)
     assign_exclusive_channel(cadence, 'voice')
     adapter = get_voice_adapter(cfg.voice_provider)
-    phone_e164 = outbound.phone_e164(prospect.contact_phone) if hasattr(outbound, 'phone_e164') else prospect.contact_phone
+    phone_e164 = outbound.phone_e164(prospect.contact_phone)
+    accepted_before = OutboundInteractionLog.objects.filter(
+        prospect=prospect, channel='voice', direction='outbound', outcome='dispatched',
+    ).count()
+    idempotency_key = f'inova-voice-p{prospect.pk}-n{accepted_before + 1}'
     result = adapter.start_call(
         phone_e164=phone_e164 or prospect.contact_phone,
         company_name=prospect.company_name,
         contact_name=prospect.contact_name,
         script_variant=script_variant,
+        idempotency_key=idempotency_key,
+        prospect_id=prospect.pk,
     )
-    ts = now or timezone.now()
     if result.ok:
         prospect.last_contact_at = ts
         update_fields = ['last_contact_at', 'updated_at']
@@ -438,30 +481,68 @@ def dispatch_voice_call(
             prospect.status = 'outbound_prospecting'
             update_fields.append('status')
         prospect.save(update_fields=update_fields)
-        if cadence.state in ('idle', 'queued', 'email_active'):
+        if cadence.state in ('idle', 'queued', 'email_active', 'failed'):
             cadence.state = 'voice_active'
             cadence.save(update_fields=['state', 'updated_at'])
     else:
-        cadence.state = 'failed'
-        cadence.last_error = result.error
-        cadence.last_error_at = ts
-        cadence.save(update_fields=['state', 'last_error', 'last_error_at', 'updated_at'])
+        _record_dispatch_failure(cadence, result, ts)
 
-    log_entry = OutboundInteractionLog.objects.create(
+    log_entry = _create_log(
+        now,
         prospect=prospect,
         channel='voice',
         direction='outbound',
         provider=result.provider,
         external_id=result.external_id,
-        status=result.status if result.ok else 'failed',
-        outcome='dispatched' if result.ok else 'provider_error',
+        status=_log_status(result),
+        outcome='dispatched' if result.ok else _failure_outcome(result),
         payload_summary=result.meta,
         error_message=result.error,
+        error_kind=result.error_kind,
+        dedupe_key=idempotency_key,
         created_by=user,
     )
-    if now is not None:
-        OutboundInteractionLog.objects.filter(pk=log_entry.pk).update(created_at=ts)
     return result, log_entry
+
+
+def _create_log(now: datetime | None, **fields) -> OutboundInteractionLog:
+    """Cria o registro; com ``now`` explícito (testes, tarefas), grava essa hora."""
+    log_entry = OutboundInteractionLog.objects.create(**fields)
+    if now is not None:
+        OutboundInteractionLog.objects.filter(pk=log_entry.pk).update(created_at=now)
+        log_entry.created_at = now
+    return log_entry
+
+
+def _log_status(result: DispatchResult) -> str:
+    if result.ok:
+        return result.status
+    return 'uncertain' if result.uncertain else 'failed'
+
+
+def _failure_outcome(result: DispatchResult) -> str:
+    return 'provider_not_configured' if result.error_kind == 'not_configured' else 'provider_error'
+
+
+def _record_dispatch_failure(cadence: OutboundCadence, result: DispatchResult, ts: datetime) -> None:
+    """Falha visível na cadência. Só vira 'failed' no primeiro contato: uma falha de
+    lembrete não pode apagar o estado de reunião marcada."""
+    cadence.last_error = result.error
+    cadence.last_error_at = ts
+    fields = ['last_error', 'last_error_at', 'updated_at']
+    if cadence.state in ('idle', 'queued'):
+        cadence.state = 'failed'
+        fields.append('state')
+    cadence.save(update_fields=fields)
+
+
+def whatsapp_service_window_open(cadence: OutboundCadence, now: datetime | None = None) -> bool:
+    last = cadence.whatsapp_last_inbound_at
+    return bool(last) and (now or timezone.now()) - last < WHATSAPP_SERVICE_WINDOW
+
+
+def whatsapp_provider_enforces_window(provider_name: str) -> bool:
+    return provider_name == 'meta_cloud_api'
 
 
 def dispatch_whatsapp_message(
@@ -470,16 +551,30 @@ def dispatch_whatsapp_message(
     *,
     is_cold_api: bool = False,
     template_name: str = '',
+    template_language: str = '',
+    template_variables: dict | list | None = None,
+    purpose: str = '',
+    dedupe_key: str = '',
+    attempt: int = 1,
     user=None,
     now: datetime | None = None,
 ) -> tuple[DispatchResult, OutboundInteractionLog]:
-    """Envia mensagem WhatsApp via adaptador respeitando kill switch, opt-in, exclusividade, janela e teto."""
+    """Envia mensagem WhatsApp respeitando interruptores, autorização, exclusividade, janela de
+    horário, teto diário e a janela de 24h da Meta (fora dela, só modelo aprovado).
+
+    ``purpose``/``dedupe_key``: envio automático (resposta da IA, lembrete) com chave lógica;
+    só esses ganham retentativa segura agendada (retry_policy)."""
     cfg = get_automation_config()
+    ts = now or timezone.now()
+    base_payload = {'preview': (text or '')[:160], 'template': template_name, 'is_cold_api': is_cold_api}
+    if purpose:
+        base_payload['purpose'] = purpose
     allowed, reason = check_dispatch_allowed(
         prospect, 'whatsapp', is_cold_whatsapp_api=is_cold_api, now=now, config=cfg,
     )
     if not allowed:
-        log_entry = OutboundInteractionLog.objects.create(
+        log_entry = _create_log(
+            now,
             prospect=prospect,
             channel='whatsapp',
             direction='outbound',
@@ -487,22 +582,52 @@ def dispatch_whatsapp_message(
             status='blocked',
             outcome=reason,
             error_message=f'Envio WhatsApp bloqueado: {reason}',
+            payload_summary=base_payload,
+            dedupe_key=dedupe_key[:120],
+            attempt=attempt,
             created_by=user,
         )
         return DispatchResult(ok=False, provider=cfg.whatsapp_provider, status='blocked', error=reason), log_entry
 
     cadence = get_or_create_cadence(prospect)
+    adapter = get_whatsapp_adapter(cfg.whatsapp_provider)
+    if (
+        getattr(adapter, 'enforces_service_window', False)
+        and not template_name
+        and not whatsapp_service_window_open(cadence, ts)
+    ):
+        reason = 'whatsapp_24h_window_closed'
+        log_entry = _create_log(
+            now,
+            prospect=prospect,
+            channel='whatsapp',
+            direction='outbound',
+            provider=cfg.whatsapp_provider,
+            status='blocked',
+            outcome=reason,
+            error_kind='outside_24h_window',
+            error_message=(
+                'Envio WhatsApp bloqueado: fora da janela de 24 horas desde a última mensagem do lead; '
+                'só modelo (template) aprovado pela Meta pode ser enviado.'
+            ),
+            payload_summary=base_payload,
+            dedupe_key=dedupe_key[:120],
+            attempt=attempt,
+            created_by=user,
+        )
+        return DispatchResult(ok=False, provider=cfg.whatsapp_provider, status='blocked', error=reason), log_entry
+
     if is_cold_api:
         assign_exclusive_channel(cadence, 'whatsapp_api')
 
-    adapter = get_whatsapp_adapter(cfg.whatsapp_provider)
-    phone_e164 = outbound.phone_e164(prospect.contact_phone) if hasattr(outbound, 'phone_e164') else prospect.contact_phone
+    phone_e164 = outbound.phone_e164(prospect.contact_phone)
     result = adapter.send_message(
         phone_e164=phone_e164 or prospect.contact_phone,
         text=text,
         template_name=template_name,
+        variables=template_variables,
+        language=template_language,
     )
-    ts = now or timezone.now()
     if result.ok:
         prospect.last_contact_at = ts
         update_fields = ['last_contact_at', 'updated_at']
@@ -510,27 +635,36 @@ def dispatch_whatsapp_message(
             prospect.status = 'outbound_prospecting'
             update_fields.append('status')
         prospect.save(update_fields=update_fields)
-        if cadence.state in ('idle', 'queued', 'email_active'):
+        if cadence.state in ('idle', 'queued', 'email_active', 'failed'):
             cadence.state = 'whatsapp_active'
             cadence.save(update_fields=['state', 'updated_at'])
     else:
-        cadence.state = 'failed'
-        cadence.last_error = result.error
-        cadence.last_error_at = ts
-        cadence.save(update_fields=['state', 'last_error', 'last_error_at', 'updated_at'])
+        _record_dispatch_failure(cadence, result, ts)
 
-    log_entry = OutboundInteractionLog.objects.create(
+    retry_at = None if result.ok else next_retry_time(attempt, ts, retry_safe=result.retry_safe, purpose=purpose)
+    payload = dict(base_payload)
+    if retry_at is not None:
+        # Guarda o necessário para reenviar exatamente a mesma mensagem.
+        payload.update({
+            'text': (text or '')[:4096],
+            'template_language': template_language,
+            'template_variables': template_variables,
+        })
+    log_entry = _create_log(
+        now,
         prospect=prospect,
         channel='whatsapp',
         direction='outbound',
         provider=result.provider,
         external_id=result.external_id,
-        status=result.status if result.ok else 'failed',
-        outcome='sent' if result.ok else 'provider_error',
-        payload_summary={'preview': text[:160], 'template': template_name, 'is_cold_api': is_cold_api},
+        status=_log_status(result),
+        outcome='sent' if result.ok else _failure_outcome(result),
+        payload_summary=payload,
         error_message=result.error,
+        error_kind=result.error_kind,
+        dedupe_key=dedupe_key[:120],
+        attempt=attempt,
+        next_retry_at=retry_at,
         created_by=user,
     )
-    if now is not None:
-        OutboundInteractionLog.objects.filter(pk=log_entry.pk).update(created_at=ts)
     return result, log_entry
