@@ -426,7 +426,7 @@ export default function OutboundOpsTab() {
 
           <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-4 shadow-card">
             <div className="flex items-center justify-between text-gray-500 dark:text-gray-400 text-xs font-medium">
-              <span>Saúde e Fila Humana</span>
+              <span>Falhas e fila humana</span>
               <AlertTriangle className={`w-4 h-4 ${data.failures_count > 0 ? 'text-red-500' : 'text-emerald-500'}`} />
             </div>
             <div className="mt-2 flex items-baseline gap-3">
@@ -762,8 +762,8 @@ export default function OutboundOpsTab() {
                     {simResult.meta?.engine && (
                       <span className="px-2 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200">
                         {simResult.meta.guard
-                          ? 'Motor: Proteção automática (resposta fixa)'
-                          : `Motor: ${engineLabel(simResult.meta.engine)}${
+                          ? 'Quem respondeu: proteção automática (resposta fixa)'
+                          : `Quem respondeu: ${engineLabel(simResult.meta.engine)}${
                               simResult.meta.fallback_reason
                                 ? ` (${fallbackLabel(simResult.meta.fallback_reason) || reasonLabel(simResult.meta.fallback_reason)})`
                                 : ''

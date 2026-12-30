@@ -28,11 +28,11 @@ export default function CRMPage() {
       {/* Header */}
       <div className="mb-6">
         <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">CRM</h1>
-        <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">Gestão comercial completa — do lead ao pós-venda</p>
+        <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">Gestão comercial completa, do lead ao pós-venda</p>
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-1 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-1 shadow-card mb-6 w-full sm:w-fit overflow-x-auto">
+      <div className="flex flex-wrap gap-1 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-1 shadow-card mb-6 w-full sm:w-fit">
         {tabs.map(({ key, label, icon: Icon }) => (
           <button
             key={key}
