@@ -443,6 +443,69 @@ if ENFORCE_ADMIN_2FA and not TOTP_ENCRYPTION_KEY:
 # ─── N8N INTEGRATION ─────────────────────────────────────────────────────────
 N8N_API_KEY = os.environ.get('N8N_API_KEY', '')
 
+
+# ─── PROSPECÇÃO OUTBOUND FASE 2 — IA e provedores reais ──────────────────────
+# Tudo vazio por padrão: sem estas variáveis o ERP usa os adaptadores simulados e
+# o fluxo de regras fixas da assistente. Chaves SÓ por variável de ambiente (nunca
+# no banco, em log ou em mensagem de erro). Ver docs/prospeccao-outbound-fase2.md
+# (ADR-007 a ADR-011) e o .env.example.
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        logging.getLogger('django').warning('CONFIG: %s=%r inválido — usando %s.', name, raw, default)
+        return default
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, float(raw))
+    except ValueError:
+        logging.getLogger('django').warning('CONFIG: %s=%r inválido — usando %s.', name, raw, default)
+        return default
+
+
+# Modelo de linguagem da assistente do WhatsApp (anthropic | openai | gemini).
+OUTBOUND_LLM_PROVIDER = os.environ.get('OUTBOUND_LLM_PROVIDER', '').strip().lower()
+OUTBOUND_LLM_MODEL = os.environ.get('OUTBOUND_LLM_MODEL', '').strip()
+OUTBOUND_LLM_API_KEY = os.environ.get('OUTBOUND_LLM_API_KEY', '').strip()
+OUTBOUND_LLM_TIMEOUT_SECONDS = _env_float('OUTBOUND_LLM_TIMEOUT_SECONDS', 10.0, minimum=1.0)
+OUTBOUND_LLM_MAX_OUTPUT_TOKENS = _env_int('OUTBOUND_LLM_MAX_OUTPUT_TOKENS', 400, minimum=64)
+OUTBOUND_LLM_DAILY_TOKEN_BUDGET = _env_int('OUTBOUND_LLM_DAILY_TOKEN_BUDGET', 300_000)
+OUTBOUND_LLM_DAILY_CALL_LIMIT = _env_int('OUTBOUND_LLM_DAILY_CALL_LIMIT', 400)
+OUTBOUND_LLM_HISTORY_TURNS = _env_int('OUTBOUND_LLM_HISTORY_TURNS', 12, minimum=2)
+OUTBOUND_LLM_MAX_REPLY_CHARS = _env_int('OUTBOUND_LLM_MAX_REPLY_CHARS', 600, minimum=120)
+# Só OpenAI: esforço de raciocínio (vazio = não envia o parâmetro).
+OUTBOUND_LLM_REASONING_EFFORT = os.environ.get('OUTBOUND_LLM_REASONING_EFFORT', '').strip().lower()
+
+# Timeout dos conectores HTTP (WhatsApp, Retell, Smartlead).
+OUTBOUND_HTTP_TIMEOUT_SECONDS = _env_float('OUTBOUND_HTTP_TIMEOUT_SECONDS', 10.0, minimum=1.0)
+
+# WhatsApp Cloud API (Meta). WHATSAPP_WEBHOOK_SECRET = App Secret do app da Meta:
+# sem ele o webhook POST é recusado.
+WHATSAPP_CLOUD_API_VERSION = os.environ.get('WHATSAPP_CLOUD_API_VERSION', '').strip()
+WHATSAPP_PHONE_NUMBER_ID = os.environ.get('WHATSAPP_PHONE_NUMBER_ID', '').strip()
+WHATSAPP_ACCESS_TOKEN = os.environ.get('WHATSAPP_ACCESS_TOKEN', '').strip()
+WHATSAPP_WEBHOOK_VERIFY_TOKEN = os.environ.get('WHATSAPP_WEBHOOK_VERIFY_TOKEN', '').strip()
+WHATSAPP_WEBHOOK_SECRET = os.environ.get('WHATSAPP_WEBHOOK_SECRET', '').strip()
+WHATSAPP_TEMPLATE_LANGUAGE = os.environ.get('WHATSAPP_TEMPLATE_LANGUAGE', '').strip() or 'pt_BR'
+
+# Voz IA (Retell, com número Twilio importado). A mesma API key assina o webhook.
+RETELL_API_KEY = os.environ.get('RETELL_API_KEY', '').strip()
+RETELL_FROM_NUMBER = os.environ.get('RETELL_FROM_NUMBER', '').strip()
+RETELL_AGENT_ID = os.environ.get('RETELL_AGENT_ID', '').strip()
+
+# E-mail frio (Smartlead). A sequência 0/1/4/8 mora na campanha; o ERP inscreve.
+SMARTLEAD_API_KEY = os.environ.get('SMARTLEAD_API_KEY', '').strip()
+SMARTLEAD_CAMPAIGN_ID = os.environ.get('SMARTLEAD_CAMPAIGN_ID', '').strip()
+SMARTLEAD_WEBHOOK_SECRET = os.environ.get('SMARTLEAD_WEBHOOK_SECRET', '').strip()
+
 # ─── CORS ──────────────────────────────────────────────────────────────────────
 
 CORS_ALLOWED_ORIGINS = [
@@ -661,6 +724,21 @@ CELERY_BEAT_SCHEDULE = {
     'support-autoclose-resolved': {
         'task': 'support.tasks.close_stale_resolved',
         'schedule': crontab(hour=7, minute=30),
+    },
+    # Prospecção outbound Fase 2 (ADR-009). As três respeitam interruptor geral e
+    # por canal (DESLIGADOS por padrão), janela de horário e teto diário; usam trava
+    # pg_try_advisory_lock e são idempotentes. Com tudo desligado, não fazem nada.
+    'outbound-send-meeting-reminders': {
+        'task': 'sales.outbound.send_meeting_reminders',
+        'schedule': crontab(minute='*/15'),
+    },
+    'outbound-process-email-sequence': {
+        'task': 'sales.outbound.process_email_sequence',
+        'schedule': crontab(minute='5-59/15'),
+    },
+    'outbound-retry-safe-failures': {
+        'task': 'sales.outbound.retry_safe_failures',
+        'schedule': crontab(minute='*/10'),
     },
 }
 

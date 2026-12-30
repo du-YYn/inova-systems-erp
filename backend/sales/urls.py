@@ -24,5 +24,6 @@ urlpatterns = [
     path('website-lead/', WebsiteLeadCreateView.as_view(), name='website-lead'),
     path('partner/', include('sales.partner_urls')),
     path('n8n/', include('sales.n8n_urls')),
+    path('outbound/', include('sales.outbound_fase2.urls')),
     path('', include(router.urls)),
 ]

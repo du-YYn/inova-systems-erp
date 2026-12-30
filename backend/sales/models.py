@@ -1090,3 +1090,318 @@ class ContractPaymentPlan(models.Model):
 
     def __str__(self):
         return f"Pagamento — {self.contract.number} ({self.get_plan_type_display()})"
+
+
+# ─── Prospecção Outbound — Fase 2 (Automação, Cadência e Governança) ─────────
+
+
+class OutboundAutomationConfig(models.Model):
+    """Configuração singleton da automação outbound (Fase 2).
+
+    Todos os interruptores (global e por canal) começam DESLIGADOS por padrão
+    para evitar disparos acidentais em produção.
+    """
+    PROVIDER_CHOICES = [
+        ('simulated', 'Simulado (local / testes)'),
+        ('twilio_vapi', 'Twilio + Vapi (Voz IA)'),
+        ('twilio_retell', 'Twilio + Retell (Voz IA)'),
+        ('meta_cloud_api', 'Meta WhatsApp Cloud API (Coexistência)'),
+        ('smartlead', 'Smartlead (E-mail Frio)'),
+        ('instantly', 'Instantly (E-mail Frio)'),
+    ]
+
+    # Interruptores de segurança — SEMPRE desligados por padrão
+    global_enabled = models.BooleanField(default=False)
+    voice_enabled = models.BooleanField(default=False)
+    whatsapp_enabled = models.BooleanField(default=False)
+    email_enabled = models.BooleanField(default=False)
+
+    # Compliance: padrão é WhatsApp automático apenas para quem autorizou
+    whatsapp_require_opt_in = models.BooleanField(default=True)
+
+    # Tetos diários por canal
+    daily_cap_voice = models.PositiveIntegerField(default=120)
+    daily_cap_whatsapp = models.PositiveIntegerField(default=15)
+    daily_cap_email = models.PositiveIntegerField(default=200)
+
+    # Janela de horário de envio
+    window_start_hour = models.PositiveSmallIntegerField(default=9)
+    window_end_hour = models.PositiveSmallIntegerField(default=18)
+    window_timezone = models.CharField(max_length=64, default='America/Sao_Paulo')
+    allow_weekends = models.BooleanField(default=False)
+
+    # Provedores selecionados (padrão: simulated)
+    voice_provider = models.CharField(max_length=30, choices=PROVIDER_CHOICES, default='simulated')
+    whatsapp_provider = models.CharField(max_length=30, choices=PROVIDER_CHOICES, default='simulated')
+    email_provider = models.CharField(max_length=30, choices=PROVIDER_CHOICES, default='simulated')
+
+    # Identidade e roteiro configurável da IA (nunca se passa pelo John)
+    ai_assistant_name = models.CharField(
+        max_length=120, default='Assistente Virtual da Inova',
+    )
+    whatsapp_script_config = models.JSONField(default=dict, blank=True)
+
+    # Modelo de linguagem nas respostas do WhatsApp (ADR-007). Desligado por padrão;
+    # mesmo ligado, só vale com provedor/modelo/chave nas variáveis de ambiente.
+    ai_llm_enabled = models.BooleanField(default=False)
+
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='outbound_config_updates',
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'outbound_automation_config'
+        verbose_name = 'Configuração Outbound Fase 2'
+
+    def __str__(self):
+        return f"OutboundConfig(global={self.global_enabled})"
+
+
+class OutboundCadence(models.Model):
+    """Máquina de estados da cadência outbound por prospect (1-to-1)."""
+
+    STATE_CHOICES = [
+        ('idle', 'Aguardando'),
+        ('queued', 'Na Fila'),
+        ('voice_active', 'Voz Ativa'),
+        ('whatsapp_active', 'WhatsApp Ativo'),
+        ('email_active', 'E-mail Ativo'),
+        ('pre_qualified', 'Pré-qualificado'),
+        ('meeting_offered', 'Horários Oferecidos'),
+        ('meeting_scheduled', 'Reunião Agendada'),
+        ('meeting_confirmed', 'Reunião Confirmada'),
+        ('no_show_recovery', 'Recuperação No-Show'),
+        ('handoff_human', 'Aguardando Humano'),
+        ('completed', 'Concluída'),
+        ('stopped_opt_out', 'Parada (Opt-out)'),
+        ('failed', 'Falha Operacional'),
+    ]
+
+    EXCLUSIVE_CHANNEL_CHOICES = [
+        ('', 'Não alocado'),
+        ('voice', 'Ligação (Voz)'),
+        ('whatsapp_api', 'WhatsApp API (Abordagem Direta)'),
+    ]
+
+    OPT_IN_CHANNEL_CHOICES = [
+        ('', 'Sem autorização'),
+        ('voice_call', 'Ligação Telefônica'),
+        ('landing_page', 'Página de Captura'),
+        ('whatsapp_inbound', 'Contato Espontâneo no WhatsApp'),
+        ('manual_crm', 'Registro Manual no CRM'),
+    ]
+
+    EMAIL_STOP_REASON_CHOICES = [
+        ('', 'Ativa'),
+        ('replied', 'Lead respondeu'),
+        ('landing_signup', 'Cadastro na página'),
+        ('scheduled', 'Reunião agendada'),
+        ('opt_out', 'Pedido de descadastro'),
+        ('bounced', 'E-mail inválido/bounce'),
+        ('completed', 'Sequência concluída'),
+    ]
+
+    prospect = models.OneToOneField(
+        Prospect, on_delete=models.CASCADE, related_name='outbound_cadence',
+    )
+    state = models.CharField(max_length=30, choices=STATE_CHOICES, default='idle', db_index=True)
+
+    # Regra de exclusividade: ligação x abordagem fria pela API do WhatsApp
+    exclusive_channel = models.CharField(
+        max_length=20, choices=EXCLUSIVE_CHANNEL_CHOICES, blank=True, default='', db_index=True,
+    )
+
+    # Consentimento explícito para WhatsApp (LGPD / Política Meta)
+    whatsapp_opt_in_granted = models.BooleanField(default=False, db_index=True)
+    whatsapp_opt_in_channel = models.CharField(
+        max_length=30, choices=OPT_IN_CHANNEL_CHOICES, blank=True, default='',
+    )
+    whatsapp_opt_in_at = models.DateTimeField(null=True, blank=True)
+    whatsapp_opt_in_proof = models.TextField(blank=True, default='')
+
+    # Controle de ligações (Voz)
+    voice_attempts = models.PositiveSmallIntegerField(default=0)
+    last_voice_outcome = models.CharField(max_length=40, blank=True, default='')
+
+    # Qualificação IA no WhatsApp
+    ai_stage = models.PositiveSmallIntegerField(default=0)
+    # Turnos recentes da conversa (texto com dados pessoais mascarados) e marcadores
+    # como "já se identificou como assistente virtual". Limitado a N turnos.
+    ai_context = models.JSONField(default=dict, blank=True)
+    # Última mensagem recebida do lead pelo webhook: abre a janela de 24h da Meta.
+    whatsapp_last_inbound_at = models.DateTimeField(null=True, blank=True)
+
+    # Agendamento e anti no-show
+    offered_slots = models.JSONField(default=list, blank=True)
+    reminder_d1_sent_at = models.DateTimeField(null=True, blank=True)
+    reminder_d0_sent_at = models.DateTimeField(null=True, blank=True)
+
+    # Sequência de e-mail 0/1/4/8
+    email_step = models.PositiveSmallIntegerField(default=0)
+    email_next_send_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    email_stopped_reason = models.CharField(
+        max_length=30, choices=EMAIL_STOP_REASON_CHOICES, blank=True, default='',
+    )
+    # Tentativas seguidas do passo atual (retentativa segura com espera crescente).
+    email_attempts = models.PositiveSmallIntegerField(default=0)
+    # Provedor de campanha (Smartlead): a sequência roda lá; o ERP inscreve e
+    # propaga paradas (resposta no WhatsApp, agendamento, descadastro).
+    email_provider_ref = models.CharField(max_length=120, blank=True, default='')
+    email_enrolled_at = models.DateTimeField(null=True, blank=True)
+    email_provider_stop_synced_at = models.DateTimeField(null=True, blank=True)
+
+    # Handoff humano e visibilidade operacional de falhas
+    handoff_reason = models.CharField(max_length=255, blank=True, default='')
+    handoff_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default='')
+    last_error_at = models.DateTimeField(null=True, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'outbound_cadences'
+        indexes = [
+            models.Index(fields=['state', 'updated_at'], name='outbound_cad_state_upd_idx'),
+        ]
+
+    def __str__(self):
+        return f"Cadence(prospect={self.prospect_id}, state={self.state})"
+
+
+class OutboundInteractionLog(models.Model):
+    """Registro auditável de interações, tentativas e falhas da cadência outbound."""
+
+    CHANNEL_CHOICES = [
+        ('voice', 'Voz / Ligação'),
+        ('whatsapp', 'WhatsApp'),
+        ('email', 'E-mail'),
+        ('meeting', 'Agenda / Reunião'),
+        ('system', 'Sistema'),
+    ]
+
+    DIRECTION_CHOICES = [
+        ('outbound', 'Saída'),
+        ('inbound', 'Entrada'),
+        ('system', 'Sistema'),
+    ]
+
+    STATUS_CHOICES = [
+        ('queued', 'Na Fila'),
+        ('sent', 'Enviado'),
+        ('delivered', 'Entregue'),
+        ('answered', 'Atendida'),
+        ('no_answer', 'Não Atendida'),
+        ('voicemail', 'Caixa Postal'),
+        ('busy', 'Ocupado'),
+        ('replied', 'Respondido'),
+        ('blocked', 'Bloqueado por Regra'),
+        ('failed', 'Falha'),
+        ('read', 'Lida'),
+        # O provedor pode ter recebido (tempo esgotado depois do envio): não reenviar.
+        ('uncertain', 'Resultado incerto'),
+    ]
+
+    prospect = models.ForeignKey(
+        Prospect, on_delete=models.CASCADE, related_name='outbound_interactions',
+    )
+    channel = models.CharField(max_length=20, choices=CHANNEL_CHOICES, db_index=True)
+    direction = models.CharField(max_length=15, choices=DIRECTION_CHOICES, default='outbound')
+    provider = models.CharField(max_length=40, blank=True, default='simulated')
+    external_id = models.CharField(max_length=120, blank=True, default='', db_index=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='sent', db_index=True)
+    outcome = models.CharField(max_length=60, blank=True, default='')
+    duration_seconds = models.PositiveIntegerField(default=0)
+    payload_summary = models.JSONField(default=dict, blank=True)
+    error_message = models.TextField(blank=True, default='')
+    # Classificação da falha (timeout, network, auth, rate_limited...) para o painel.
+    error_kind = models.CharField(max_length=40, blank=True, default='')
+    # Retentativa segura (ADR-009): número da tentativa e quando repetir.
+    attempt = models.PositiveSmallIntegerField(default=1)
+    next_retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Chave lógica da ação (ex.: lembrete D-1 de uma reunião): evita envio duplicado.
+    dedupe_key = models.CharField(max_length=120, blank=True, default='', db_index=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='outbound_interactions_created',
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = 'outbound_interaction_logs'
+        ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(fields=['channel', 'direction', 'created_at'], name='outbound_log_ch_dir_dt_idx'),
+            models.Index(fields=['status', 'created_at'], name='outbound_log_status_dt_idx'),
+        ]
+
+    def __str__(self):
+        return f"Interaction({self.channel}/{self.direction}/{self.status} prospect={self.prospect_id})"
+
+
+class OutboundWebhookReceipt(models.Model):
+    """Recibo de evento de webhook: (provedor, id do evento) único = processa no máximo uma vez.
+
+    A Meta reenvia por até 7 dias e pode duplicar; Retell e Smartlead também reenviam.
+    O recibo é gravado ANTES de processar; se o processamento falhar, fica 'failed'
+    e visível no painel, sem reprocessar (nunca responder duas vezes ao lead).
+    """
+
+    PROVIDER_CHOICES = [
+        ('meta_whatsapp', 'WhatsApp (Meta)'),
+        ('retell', 'Retell (voz)'),
+        ('smartlead', 'Smartlead (e-mail)'),
+    ]
+    STATUS_CHOICES = [
+        ('processing', 'Processando'),
+        ('processed', 'Processado'),
+        ('ignored', 'Ignorado'),
+        ('failed', 'Falhou'),
+    ]
+
+    provider = models.CharField(max_length=30, choices=PROVIDER_CHOICES)
+    event_id = models.CharField(max_length=200)
+    event_type = models.CharField(max_length=60, blank=True, default='')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='processing', db_index=True)
+    prospect = models.ForeignKey(
+        Prospect, on_delete=models.SET_NULL, null=True, blank=True, related_name='outbound_webhook_receipts',
+    )
+    error_message = models.TextField(blank=True, default='')
+    received_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    processed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'outbound_webhook_receipts'
+        ordering = ['-received_at', '-id']
+        constraints = [
+            models.UniqueConstraint(fields=['provider', 'event_id'], name='outbound_webhook_receipt_uniq'),
+        ]
+
+    def __str__(self):
+        return f"WebhookReceipt({self.provider}:{self.event_id} {self.status})"
+
+
+class OutboundLLMUsageDay(models.Model):
+    """Uso diário do modelo de linguagem (dia no fuso da operação) para os tetos de custo.
+
+    `reserved_tokens` conta chamadas em andamento, para dois processos não estourarem
+    o teto ao mesmo tempo (reserva com select_for_update).
+    """
+
+    day = models.DateField(unique=True)
+    calls = models.PositiveIntegerField(default=0)
+    input_tokens = models.PositiveBigIntegerField(default=0)
+    output_tokens = models.PositiveBigIntegerField(default=0)
+    reserved_tokens = models.PositiveBigIntegerField(default=0)
+    failures = models.PositiveIntegerField(default=0)
+    budget_blocks = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'outbound_llm_usage_days'
+        ordering = ['-day']
+
+    def __str__(self):
+        return f"LLMUsage({self.day}: {self.calls} chamadas)"
